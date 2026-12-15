@@ -1,0 +1,160 @@
+openapi: 3.1.0
+info:
+  title: mailbridge
+  version: 0.1.0
+  description: >
+    Self-hosted, Resend-compatible email API (send via SES, receive via SES+S3+SQS,
+    signed webhooks). This document fully specifies the admin mailbox API (`/v1/messages`)
+    added in feat/inbox-ui; the remaining endpoints are listed at the bottom for discovery.
+servers:
+  - url: http://localhost:8787
+tags:
+  - name: mailbox
+    description: Admin JSON API over received mail (feat/inbox-ui)
+security:
+  - AdminBearer: []
+components:
+  securitySchemes:
+    AdminBearer:
+      type: http
+      scheme: bearer
+      description: Any API key whose scopes include `admin` (see `api_keys` in config).
+  parameters:
+    pageLimit:
+      name: limit
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 100, default: 25 }
+    page:
+      name: page
+      in: query
+      schema: { type: integer, minimum: 1, default: 1 }
+    q:
+      name: q
+      in: query
+      description: Full-text search over subject, from and body (SQLite FTS5; terms are ANDed, last term prefix-matched).
+      schema: { type: string }
+  schemas:
+    Message:
+      type: object
+      properties:
+        object: { type: string, const: message }
+        id: { type: string }
+        message_id: { type: [string, "null"] }
+        from: { type: string }
+        to: { type: array, items: { type: string } }
+        cc: { type: array, items: { type: string } }
+        subject: { type: [string, "null"] }
+        status: { type: string, description: routed / unrouted / ignored / quarantined }
+        thread_key: { type: [string, "null"], description: Normalized subject used to group threads. }
+        read: { type: boolean }
+        read_at: { type: [string, "null"], format: date-time }
+        deleted_at: { type: [string, "null"], format: date-time }
+        size: { type: integer }
+        has_html: { type: boolean }
+        has_text: { type: boolean }
+        created_at: { type: string, format: date-time }
+        received_at: { type: string, format: date-time }
+    MessageFull:
+      allOf:
+        - $ref: '#/components/schemas/Message'
+        - type: object
+          properties:
+            text: { type: [string, "null"] }
+            html: { type: [string, "null"], description: Raw stored HTML; UI renders a sanitized copy. }
+            attachments:
+              type: array
+              items: { $ref: '#/components/schemas/Attachment' }
+    Attachment:
+      type: object
+      properties:
+        object: { type: string, const: attachment }
+        id: { type: string }
+        filename: { type: string }
+        content_type: { type: string }
+        disposition: { type: [string, "null"] }
+        content_id: { type: [string, "null"] }
+        size: { type: integer }
+        sha256: { type: string }
+    Error:
+      type: object
+      properties:
+        statusCode: { type: integer }
+        name: { type: string }
+        message: { type: string }
+paths:
+  /v1/messages:
+    get:
+      tags: [mailbox]
+      summary: List / search messages (unread first, soft-deleted excluded)
+      parameters:
+        - $ref: '#/components/parameters/pageLimit'
+        - $ref: '#/components/parameters/page'
+        - $ref: '#/components/parameters/q'
+        - { name: unread, in: query, schema: { type: string, enum: ["1"] }, description: Only unread messages. }
+        - { name: deleted, in: query, schema: { type: string, enum: ["1"] }, description: Include soft-deleted messages. }
+      responses:
+        '200':
+          description: Paginated list, unread first.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  object: { type: string, const: list }
+                  total: { type: integer }
+                  page: { type: integer }
+                  pages: { type: integer }
+                  has_more: { type: boolean }
+                  data: { type: array, items: { $ref: '#/components/schemas/Message' } }
+        '401': { description: Missing/invalid key, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '403': { description: Key lacks the admin scope, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /v1/messages/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [mailbox]
+      summary: Get one message with body and attachment metadata
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/MessageFull' } } } }
+        '404': { description: Not found }
+    delete:
+      tags: [mailbox]
+      summary: Soft-delete a message (stamps deleted_at; row is kept)
+      responses:
+        '200': { description: Deleted, content: { application/json: { schema: { $ref: '#/components/schemas/Message' } } } }
+        '404': { description: Not found }
+  /v1/messages/{id}/read:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+      - { name: unread, in: query, schema: { type: string, enum: ["1"] }, description: Mark unread instead. }
+    post:
+      tags: [mailbox]
+      summary: Mark a message read (or unread with ?unread=1)
+      responses:
+        '200': { description: New read state, content: { application/json: { schema: { $ref: '#/components/schemas/Message' } } } }
+        '404': { description: Not found }
+
+  # ---------------------------------------------------------------------------
+  # Other endpoints (documented by summary; see src/ for details)
+  # ---------------------------------------------------------------------------
+  /health:            { get: { summary: Liveness + delivery counters (public) } }
+  /emails:            { post: { summary: Send an email (Resend-compatible; Bearer send scope) } }
+  /emails/batch:      { post: { summary: Send up to 100 emails (Bearer send scope) } }
+  /emails/{id}:       { get: { summary: Get send status (Bearer send scope) } }
+  /emails/receiving:
+    get: { summary: List inbound mail (Resend-compatible; Bearer receive-read) }
+    post: { summary: Inbound receiver webhook (internal; S3->SQS worker) }
+  /emails/receiving/{id}: { get: { summary: Get inbound mail with signed attachment URLs } }
+  /emails/receiving/{id}/attachments: { get: { summary: List attachments } }
+  /emails/receiving/{id}/attachments/{aid}: { get: { summary: Get attachment metadata } }
+  /admin/deliveries:  { get: { summary: Recent webhook deliveries (Bearer admin) } }
+  /admin/replay/{emailId}: { post: { summary: Re-queue failed webhook deliveries (Bearer admin) } }
+  /files/{key}:       { get: { summary: HMAC-signed local-store download link (dev) } }
+  /ui:                { get: { summary: Web inbox (cookie session; login at /ui/login with the admin key) } }
+  /ui/login:          { post: { summary: Create UI session from the admin key } }
+  /ui/messages/{id}:  { get: { summary: Message view (sanitized HTML in a sandboxed iframe) } }
+  /ui/attachments/{id}: { get: { summary: Attachment download } }
+  /ui/sent:           { get: { summary: Sent mail (from the sends table) } }
+  /ui/events:         { get: { summary: Delivery event log } }
+  /ui/failed:         { get: { summary: Failed deliveries with replay buttons } }
+  /ui/runs:           { get: { summary: Workflow runs (empty state until that branch lands) } }

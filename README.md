@@ -75,6 +75,9 @@ Headers: `svix-id` (= `email_id`, stable across retries), `svix-timestamp`, `svi
 
 ## Operations
 - `GET /health` (queue counts), `GET /admin/deliveries?status=failed`, `POST /admin/replay/{email_id}` (admin scope).
+- **Web UI**: `GET /ui` — server-rendered inbox (no build step; htmx vendored at `src/ui/static/htmx.min.js`). Log in at `/ui/login` with an admin-scoped API key (cookie session). Inbox search uses SQLite FTS5; message HTML is sanitized on serve and shown in a sandboxed iframe; failed deliveries have replay buttons; workflow runs render an empty state until that feature lands.
+- **Mailbox JSON API**: `GET /v1/messages` (list/search, unread first), `GET /v1/messages/{id}`, `POST /v1/messages/{id}/read`, `DELETE /v1/messages/{id}` (soft) — admin scope; see `docs/openapi.yaml`.
+- Schema migrations (`src/db.ts`) are idempotent: FTS5 index + triggers, plus guarded `ALTER TABLE` adding `read_at` / `thread_key` / `deleted_at` to `inbound`.
 - State is one SQLite file (`./data`); back it up (`sqlite3 .backup`). Raw mail/attachments live in S3 (30-day lifecycle by default).
 - Hard bounces and complaints are suppressed automatically; sends to suppressed addresses return `suppressed` without calling SES.
 
