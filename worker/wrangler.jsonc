@@ -10,20 +10,20 @@
 //   - secret INGEST_SECRET  HMAC key shared with the mailbridge ingest endpoint
 //     (`wrangler secret put INGEST_SECRET`).
 {
-  $schema: "node_modules/wrangler/config-schema.json",
-  name: "mailbridge-inbound",
-  main: "src/index.ts",
-  compatibility_date: "2026-12-01",
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "mailbridge-inbound",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
 
   // Plain vars only — never put secret values in this file (it is committed).
-  vars: {
-    MAILBRIDGE_INGEST_URL: "https://mailbridge-ingest.getzoro.com/ingest/raw",
+  "vars": {
+    "MAILBRIDGE_INGEST_URL": "https://mailbridge-ingest.getzoro.com/ingest/raw",
     // Fallback default in code is ON; pinned OFF here until R2 + Queues are approved.
-    MAILBRIDGE_FALLBACK_ENABLED: "false",
-  },
+    "MAILBRIDGE_FALLBACK_ENABLED": "false"
+  }
 
   // Durable fallback storage. Uncomment once the bucket/queue are created
   // (docs/CLOUDFLARE.md); the Worker only touches them when the fallback is on.
-  // r2_buckets: [{ binding = "MAIL_BUCKET", bucket_name = "mailbridge-raw" }],
-  // queues.producers: [{ binding = "MAIL_QUEUE", queue = "mailbridge-inbound-fallback" }],
+  // "r2_buckets": [{ "binding": "MAIL_BUCKET", "bucket_name": "mailbridge-raw" }],
+  // "queues": { "producers": [{ "binding": "MAIL_QUEUE", "queue": "mailbridge-inbound-fallback" }] }
 }
