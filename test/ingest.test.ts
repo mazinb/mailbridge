@@ -8,6 +8,7 @@ import { parseConfig } from "../src/config.js";
 import type { Ctx } from "../src/context.js";
 import { openDb } from "../src/db.js";
 import { canonicalString, sha256Hex, signIngest, verifyIngestSignature, withinClockSkew } from "../src/ingest/sign.js";
+import { EventBus } from "../src/events/bus.js";
 import { LocalStore } from "../src/inbound/store.js";
 import { LogSender } from "../src/send/log.js";
 import { buildMime } from "../src/send/mime.js";
@@ -29,7 +30,7 @@ routes:
     env,
   );
   const dir = mkdtempSync(join(tmpdir(), "mb-ingest-"));
-  const ctx: Ctx = { cfg, db: openDb(":memory:"), store: new LocalStore(dir, "http://mb.test", "file-secret"), sender: new LogSender(), env, fetch: fetch, log: () => {} };
+  const ctx: Ctx = { cfg, db: openDb(":memory:"), store: new LocalStore(dir, "http://mb.test", "file-secret"), sender: new LogSender(), bus: new EventBus(), env, fetch: fetch, log: () => {} };
   return { ctx };
 }
 

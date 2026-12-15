@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { describe, expect, it } from "vitest";
 import { createApp } from "../src/app.js";
+import { EventBus } from "../src/events/bus.js";
 import { parseConfig } from "../src/config.js";
 import type { Ctx } from "../src/context.js";
 import { openDb } from "../src/db.js";
@@ -36,6 +37,7 @@ routes:
     db: openDb(":memory:"),
     store: new LocalStore(dir, "http://mb.test", "file-secret"),
     sender: new LogSender(),
+    bus: new EventBus(),
     env: { ADMIN_KEY, HOOK_SECRET: "whsec_dev" },
     fetch,
     log: () => {},

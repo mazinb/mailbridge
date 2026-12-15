@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { openDb } from "../db.js";
+import { EventBus } from "../events/bus.js";
 import { LocalStore } from "../inbound/store.js";
 import { injectRawMessage } from "./inject.js";
 import { loadConfig } from "../config.js";
@@ -35,6 +36,7 @@ async function main(argv: string[]): Promise<number> {
     // Dev tool: always local store + log sender, whatever the config's provider says.
     store: new LocalStore(cfg.inbound.local_dir, cfg.server.base_url, secret),
     sender: new LogSender(),
+    bus: new EventBus(),
     env: process.env,
     fetch,
     log: (msg, extra) => console.error(JSON.stringify({ t: new Date().toISOString(), msg, ...extra })),

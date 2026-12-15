@@ -7,6 +7,7 @@ import type { Ctx } from "../src/context.js";
 import { openDb } from "../src/db.js";
 import { r2PullOnce, r2PullSource, type R2PullClient } from "../src/inbound/r2.js";
 import { createSources, type InboundSource } from "../src/inbound/sources.js";
+import { EventBus } from "../src/events/bus.js";
 import { LocalStore } from "../src/inbound/store.js";
 import { LogSender } from "../src/send/log.js";
 import { buildMime } from "../src/send/mime.js";
@@ -41,7 +42,7 @@ routes:
   - { name: all, match: { to: ["*@example.com"] }, targets: [zoro] }
 `, { HOOK_SECRET: "whsec_x" });
   const dir = mkdtempSync(join(tmpdir(), "mb-src-"));
-  const ctx: Ctx = { cfg, db: openDb(":memory:"), store: new LocalStore(dir, "http://mb.test", "file-secret"), sender: new LogSender(), env: {}, fetch: fetch, log: () => {} };
+  const ctx: Ctx = { cfg, db: openDb(":memory:"), store: new LocalStore(dir, "http://mb.test", "file-secret"), sender: new LogSender(), bus: new EventBus(), env: {}, fetch: fetch, log: () => {} };
   return ctx;
 }
 
