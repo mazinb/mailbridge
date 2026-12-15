@@ -1,68 +1,40 @@
-# Cloudflare Email Service — plan for mailbridge inbound (HC-15 phase B)
+# Cloudflare path (default)
 
-Goal: move mailbridge inbound receiving from SES/S3/SQS to Cloudflare Email
-Routing + the `worker/` Email Worker, with the self-hosted mailbridge service
-as the ingest behind a signed POST. Nothing here is deployed yet.
+Status: PLAN. Hermes builds the Worker, ingest endpoint and senders. Mazin approved (2026-12-15 20:00) Hermes applying ONLY: Email Routing on the test subdomain, the Email Worker deploy, and a NEW ingest hostname via a separate tunnel. The apex MX/SPF/DMARC, other records, Resend and the cutover need a separate okay.
 
-**Applied so far: NOTHING (no API token on the head as of 2026-12-15).**
-Everything below is a plan; every step is reversible by deleting the resource
-it created (see [Rollback](#rollback)).
+## Architecture
+~~~mermaid
+flowchart LR
+  S[Internet sender] -- MX on test subdomain --> ER[Cloudflare Email Routing]
+  ER -- catch-all --> W[Email Worker mailbridge-inbound]
+  W -- "HMAC-signed raw .eml" --> T[cloudflared tunnel] --> MB["mailbridge /ingest/raw (server)"]
+  W -. "server down / non-2xx" .-> R2[(R2 raw/*.eml)] --> Q[Queue]
+  MB -- pulls --> R2
+  MB --> DB[(SQLite + events)] --> WF[workflows / webhooks / Hermes]
+  APP[apps] -- "POST /emails" --> MB --> SND{{sender}}
+  SND --> CFS[Cloudflare Email Sending]
+  SND --> SMTP[SMTP relay]
+  SND -.optional.-> SES[Amazon SES]
+~~~
 
-## Platform limits that shape the design
+## Limits that shape the design (Cloudflare docs, checked 2026-12-15)
+- Email Routing inbound: **25 MiB** per message (larger rejected). Attachments are inside the raw MIME, so one POST carries them.
+- Workers Free can hit CPU limits (`EXCEEDED_CPU`): the Worker does **not parse MIME**; it buffers `message.raw` once (single-use stream), signs and forwards. Parsing happens in mailbridge.
+- Email Sending is **beta**; on Workers Free it only sends to verified destination addresses; any recipient needs **Workers Paid**. Message cap 25 MiB, 50 recipients, daily quota grows with reputation.
+- A domain/subdomain can only receive mail for one provider at a time: **never move the apex MX until the subdomain test passes** (apex MX is Resend's today).
 
-| Limit | Value | Why it matters here | Source |
-|---|---|---|---|
-| Message size (Email Service, incl. attachments) | 25 MiB | Worker hard-rejects > 25 MiB with `setReject` | <https://developers.cloudflare.com/email-service/platform/limits/> |
-| Workers Free CPU time | 10 ms per invocation (Error 1102 `exceededCpu` beyond) | Worker buffers/forwards raw bytes only — **no MIME parsing in the Worker** | <https://developers.cloudflare.com/workers/platform/limits/> |
-| Workers Free memory / requests | 128 MB / 100k req per day | Fine for per-message handling at this scale | <https://developers.cloudflare.com/workers/platform/limits/> |
-| Email Sending (beta) availability | Free and Paid plans | Outbound path later | <https://developers.cloudflare.com/email-service/> |
-| Email Sending recipients on Workers **Free** | Only verified destination addresses, unless a sending domain is onboarded **and** the plan is Paid — arbitrary recipients need Workers Paid | Outbound sending to arbitrary recipients is a Paid feature; deferred | <https://developers.cloudflare.com/email-service/platform/limits/> |
+## Worker contract
+Headers: `X-Mailbridge-Timestamp` (unix s), `X-Mailbridge-Signature` = hex HMAC-SHA256(INGEST_SECRET, timestamp + "." + sha256hex(body)), `X-Mailbridge-Envelope-From/To`, `X-Mailbridge-Message-Id`. Body = raw .eml. mailbridge accepts within a 5 minute window, constant-time compare, idempotent per Message-Id / body hash. On failure (timeout 8 s or non-2xx) the Worker writes `raw/<ts>-<rand>.eml` to R2 with the envelope in custom metadata and enqueues it; mailbridge pulls and processes later. Never `setReject` for transient errors.
 
-## Phase 1 — test subdomain `in.getzoro.com` (exact planned changes)
+## Test on a subdomain (Mazin approves each; none applied yet)
+1. Choose `in.getzoro.com` (or `mail.getzoro.com`).
+2. Cloudflare dashboard -> Email Routing -> add the subdomain; accept the MX + SPF records the wizard shows (only on that subdomain).
+3. Routing rule: catch-all -> Worker `mailbridge-inbound`.
+4. Create R2 bucket `mailbridge-mail` and Queue `mailbridge-mail`; Worker secrets `INGEST_SECRET`, `MAILBRIDGE_INGEST_URL`.
+5. cloudflared ingress hostname `mailbridge-ingest.getzoro.com` -> `http://127.0.0.1:<port>/ingest/raw` only (path-restricted; WAF/Access rule).
+6. Email Sending: onboard the sending domain (`wrangler email sending enable <domain>` or dashboard), confirm availability on the account.
+7. Test plan: send a 5 MB PDF from Gmail to `x@in.getzoro.com` -> event `email.received`, attachment sha256 equal; stop mailbridge, send again -> lands in R2/Queue, restart -> processed once; bad signature -> 401; replay -> no duplicate.
+8. Later, separately approved: apex MX -> Cloudflare Email Routing (cutover) with rollback to Resend's MX record.
 
-1. **Email Routing on the zone** (`getzoro.com`): enable Email Routing for the
-   subdomain `in.getzoro.com` only.
-2. **DNS via the Cloudflare wizard**: accept the wizard's records for
-   `in.getzoro.com` — MX → Cloudflare Email Routing, plus the SPF TXT record it
-   generates. Change nothing on the apex.
-3. **Catch-all rule → Worker**: create a catch-all rule for `*@in.getzoro.com`
-   with the action "Send to a Worker" → Worker `mailbridge-inbound`
-   (`worker/` in this repo; see [worker/README.md](../worker/README.md)).
-4. **Worker secrets / vars** (after `wrangler deploy` from `worker/`):
-   - `wrangler secret put INGEST_SECRET` (same value the mailbridge ingest
-     endpoint validates; never committed);
-   - vars already in `worker/wrangler.jsonc`: `MAILBRIDGE_INGEST_URL`,
-     `MAILBRIDGE_FALLBACK_ENABLED=false`.
-5. **Ingress exposure**: the mailbridge service must be reachable at
-   `mailbridge-ingest.getzoro.com` → `http://127.0.0.1:<mailbridge-port>/ingest/raw`
-   (tunnel/proxy per existing setup). The raw-ingest endpoint + HMAC check on
-   the mailbridge side is a separate code change (later step in this phase).
-6. **Deferred, not in phase 1**: R2 bucket (`MAIL_BUCKET`) and Queue
-   (`MAIL_QUEUE`) creation — the durable-fallback path stays disabled via
-   `MAILBRIDGE_FALLBACK_ENABLED="false"` until both exist and are approved.
-   Uncomment the bindings in `worker/wrangler.jsonc` and flip the var when
-   approved.
-7. **Deferred, not in phase 1**: Email Sending onboarding (domain verification,
-   DKIM) — outbound remains SES until then; note the Free-plan verified-
-   destinations-only restriction above before planning any cutover of sending.
-
-## Phase 2 — apex cutover (separate, later step)
-
-Only after phase 1 has soaked on `in.getzoro.com`:
-
-- Move the apex MX records to Cloudflare Email Routing and add a catch-all
-  (or per-address) rules for `getzoro.com` → the same Worker.
-- This changes where the domain's mail is delivered; it is deliberately NOT
-  part of phase 1 so a mistake can't take down the primary address.
-
-## Rollback
-
-| Step | Rollback action | Status |
-|---|---|---|
-| Email Routing on zone | Disable Email Routing / delete the `in.getzoro.com` rules; MX records revert to the previous provider | not applied |
-| Wizard DNS (MX + SPF TXT for `in.getzoro.com`) | Delete the created MX/TXT records for the subdomain | not applied |
-| Catch-all → Worker rule | Set catch-all action back to the previous destination (or drop) | not applied |
-| Worker `mailbridge-inbound` | `wrangler delete` (or delete in dashboard); secrets go with it | not applied |
-| Worker secrets | `wrangler secret delete <NAME>` | not applied |
-| R2 bucket / Queue (deferred) | `wrangler r2 bucket delete` / `wrangler queues delete` | not created |
-| Apex MX cutover (phase 2) | Restore previous apex MX records | not applied |
+## Access
+Hermes uses the Cloudflare access already on its server (never printed). It verifies scopes first (Zone DNS read/edit, Email Routing, Workers Scripts) and reports any missing permission. Note: the cloudflared cert only covers tunnels and DNS CNAME routing, not Email Routing or Workers; those need an API token or wrangler login. Still needed from Mazin: the Workers Paid yes/no, whether Email Sending is available, and a later okay for the apex cutover.
