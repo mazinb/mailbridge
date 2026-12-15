@@ -1,0 +1,17 @@
+# Example. Copy config/mailbridge.example.yaml to config/mailbridge.yaml and .env.example to .env first.
+services:
+  mailbridge:
+    build: .
+    image: mailbridge:local
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      MAILBRIDGE_CONFIG: /config/mailbridge.yaml
+    volumes:
+      - ./config:/config:ro
+      - mailbridge-data:/app/data
+    ports:
+      - "127.0.0.1:8787:8787"   # put a tunnel / reverse proxy in front; never expose plain HTTP publicly
+    mem_limit: 512m
+volumes:
+  mailbridge-data:

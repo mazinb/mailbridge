@@ -1,0 +1,56 @@
+# mailbridge configuration. Copy to config/mailbridge.yaml. Dollar-brace-NAME-brace placeholders are expanded from the environment at load.
+# Nothing here is hardcoded in the code: domains, addresses, routes and targets are all yours.
+
+server:
+  port: 8787
+  base_url: https://mail.example.com      # public URL of this service
+
+database: ./data/mailbridge.db
+
+aws:
+  region: ap-northeast-1
+  s3_bucket: mailbridge-inbound-123456789012-ap-northeast-1   # stack output InboundBucketName
+  inbound_queue_url: https://sqs.ap-northeast-1.amazonaws.com/123456789012/mailbridge-inbound   # stack output
+  events_queue_url:  https://sqs.ap-northeast-1.amazonaws.com/123456789012/mailbridge-ses-events # stack output
+  ses_configuration_set: mailbridge
+
+send:
+  provider: ses                           # ses | log (log = dev only, nothing is sent)
+  allowed_from_domains: [example.com, "*.example.com"]
+
+inbound:
+  # Recipient patterns this instance accepts (* wildcards). Mail to anything else is stored as "ignored".
+  accept: ["*@example.com", "*@mail.example.com"]
+  store: s3                               # s3 | local
+  text_max_bytes: 262144
+  attachment_url_ttl_seconds: 86400
+  quarantine_failed_verdicts: true
+
+api_keys:
+  - { name: zoro-app, key_env: MAILBRIDGE_KEY_ZORO,  scopes: [send, receive-read] }
+  - { name: admin,    key_env: MAILBRIDGE_KEY_ADMIN, scopes: [admin] }
+
+# Where inbound mail is delivered.
+targets:
+  zoro-hook:                              # Svix-signed Resend-style webhook
+    type: webhook
+    url: https://www.example.com/api/webhooks/resend/inbound
+    secret_env: ZORO_WEBHOOK_SECRET
+    inline_max_bytes: 0                   # 0 = attachment download URLs only
+  zoro-ingest:                            # Bearer-auth normalized body
+    type: ingest
+    url: https://www.example.com/api/mobile/mailbox/ingest
+    secret_env: ZORO_INGEST_SECRET
+
+# First matching routes win per target set; "stop: true" ends evaluation.
+routes:
+  - name: support
+    match: { to: ["support@example.com"] }
+    targets: [zoro-hook]
+    stop: true
+  - name: everything-else
+    match:
+      to: ["*@example.com"]
+      not_to: ["noreply@example.com"]
+      from: ["*"]
+    targets: [zoro-hook]
