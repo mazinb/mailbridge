@@ -1,0 +1,309 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  mailbridge AWS foundation (ap-northeast-1): SES domain identity (Easy DKIM + custom MAIL FROM), inbound mail to S3,
+  SQS (+DLQ) notifications, SES event pipeline (SNS -> SQS), and a least-privilege IAM user for mailbridge.
+  Does NOT activate the receipt rule set, change DNS, or create access keys (see docs/SETUP-AWS.md).
+
+Parameters:
+  DomainName:
+    Type: String
+    Default: getzoro.com
+    Description: Domain to send/receive for.
+  MailFromSubdomain:
+    Type: String
+    Default: bounce
+    Description: "Custom MAIL FROM subdomain label (bounce.DOMAIN). Do not use send, because send.getzoro.com belongs to Resend."
+  RawMailRetentionDays:
+    Type: Number
+    Default: 30
+    MinValue: 1
+    Description: Days to keep raw mail and extracted attachments in S3.
+  ConfigurationSetName:
+    Type: String
+    Default: mailbridge
+  CreateIdentity:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: Set to "false" if the SES identity for the domain already exists in this region (stack would fail with AlreadyExists). Then configure DKIM/MAIL FROM on the existing identity by hand.
+  EnableReceiving:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: Create the receipt rule set + rule. It stays INACTIVE until you activate it (cutover step).
+
+Conditions:
+  CreateIdentityRes: !Equals [!Ref CreateIdentity, "true"]
+  CreateReceiving: !Equals [!Ref EnableReceiving, "true"]
+
+Resources:
+  # ---------------------------------------------------------------- SES identity + sending
+  ConfigurationSet:
+    Type: AWS::SES::ConfigurationSet
+    Properties:
+      Name: !Ref ConfigurationSetName
+      ReputationOptions:
+        ReputationMetricsEnabled: true
+      SendingOptions:
+        SendingEnabled: true
+
+  EmailIdentity:
+    Type: AWS::SES::EmailIdentity
+    Condition: CreateIdentityRes
+    Properties:
+      EmailIdentity: !Ref DomainName
+      DkimAttributes:
+        SigningEnabled: true            # Easy DKIM (3 CNAMEs, RSA 2048)
+      MailFromAttributes:
+        MailFromDomain: !Sub "${MailFromSubdomain}.${DomainName}"
+        BehaviorOnMxFailure: USE_DEFAULT_VALUE
+      ConfigurationSetAttributes:
+        ConfigurationSetName: !Ref ConfigurationSet
+      FeedbackAttributes:
+        EmailForwardingEnabled: false
+
+  # SES events (delivery, bounce, complaint, reject, delay) -> SNS -> SQS (small JSON; no attachment content involved)
+  SesEventsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: mailbridge-ses-events
+
+  SesEventsTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref SesEventsTopic]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowSesPublish
+            Effect: Allow
+            Principal: { Service: ses.amazonaws.com }
+            Action: sns:Publish
+            Resource: !Ref SesEventsTopic
+            Condition:
+              StringEquals: { "AWS:SourceAccount": !Ref "AWS::AccountId" }
+              StringLike: { "AWS:SourceArn": !Sub "arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:configuration-set/${ConfigurationSetName}" }
+
+  ConfigurationSetEventDestination:
+    Type: AWS::SES::ConfigurationSetEventDestination
+    DependsOn: SesEventsTopicPolicy
+    Properties:
+      ConfigurationSetName: !Ref ConfigurationSet
+      EventDestination:
+        Name: mailbridge-events
+        Enabled: true
+        MatchingEventTypes: [send, delivery, bounce, complaint, reject, deliveryDelay]
+        SnsDestination:
+          TopicARN: !Ref SesEventsTopic
+
+  SesEventsDlq:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: mailbridge-ses-events-dlq
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+
+  SesEventsQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: mailbridge-ses-events
+      VisibilityTimeout: 60
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt SesEventsDlq.Arn
+        maxReceiveCount: 5
+
+  SesEventsQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues: [!Ref SesEventsQueue]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowSnsSend
+            Effect: Allow
+            Principal: { Service: sns.amazonaws.com }
+            Action: sqs:SendMessage
+            Resource: !GetAtt SesEventsQueue.Arn
+            Condition:
+              ArnEquals: { "aws:SourceArn": !Ref SesEventsTopic }
+
+  SesEventsSubscription:
+    Type: AWS::SNS::Subscription
+    DependsOn: SesEventsQueuePolicy
+    Properties:
+      TopicArn: !Ref SesEventsTopic
+      Protocol: sqs
+      Endpoint: !GetAtt SesEventsQueue.Arn
+      RawMessageDelivery: true
+
+  # ---------------------------------------------------------------- inbound: SES -> S3 -> SQS
+  # Raw mail goes to S3 (SES limit ~40 MB), NOT SNS (SNS action caps content at 150 KB and bigger mail bounces).
+  # The bucket name is built from account/region so the queue policy can reference it without a dependency cycle.
+  InboundDlq:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: mailbridge-inbound-dlq
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+
+  InboundQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: mailbridge-inbound
+      VisibilityTimeout: 120
+      MessageRetentionPeriod: 1209600     # 14 days: mailbridge may be offline for a while without losing mail
+      SqsManagedSseEnabled: true
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt InboundDlq.Arn
+        maxReceiveCount: 5
+
+  InboundQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues: [!Ref InboundQueue]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowS3Notifications
+            Effect: Allow
+            Principal: { Service: s3.amazonaws.com }
+            Action: sqs:SendMessage
+            Resource: !GetAtt InboundQueue.Arn
+            Condition:
+              ArnEquals: { "aws:SourceArn": !Sub "arn:${AWS::Partition}:s3:::mailbridge-inbound-${AWS::AccountId}-${AWS::Region}" }
+              StringEquals: { "aws:SourceAccount": !Ref "AWS::AccountId" }
+
+  InboundBucket:
+    Type: AWS::S3::Bucket
+    DependsOn: InboundQueuePolicy
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub "mailbridge-inbound-${AWS::AccountId}-${AWS::Region}"
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules: [{ ObjectOwnership: BucketOwnerEnforced }]
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-raw-mail
+            Status: Enabled
+            Prefix: raw/
+            ExpirationInDays: !Ref RawMailRetentionDays
+          - Id: expire-attachments
+            Status: Enabled
+            Prefix: att/
+            ExpirationInDays: !Ref RawMailRetentionDays
+          - Id: abort-multipart
+            Status: Enabled
+            AbortIncompleteMultipartUpload: { DaysAfterInitiation: 1 }
+      NotificationConfiguration:
+        QueueConfigurations:
+          - Event: "s3:ObjectCreated:*"
+            Queue: !GetAtt InboundQueue.Arn
+            Filter:
+              S3Key:
+                Rules: [{ Name: prefix, Value: raw/ }]
+
+  InboundBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref InboundBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowSesPutRawMail
+            Effect: Allow
+            Principal: { Service: ses.amazonaws.com }
+            Action: s3:PutObject
+            Resource: !Sub "${InboundBucket.Arn}/raw/*"
+            Condition:
+              StringEquals: { "AWS:SourceAccount": !Ref "AWS::AccountId" }
+              StringLike: { "AWS:SourceArn": !Sub "arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:receipt-rule-set/*:receipt-rule/*" }
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: s3:*
+            Resource: [!GetAtt InboundBucket.Arn, !Sub "${InboundBucket.Arn}/*"]
+            Condition:
+              Bool: { "aws:SecureTransport": "false" }
+
+  ReceiptRuleSet:
+    Type: AWS::SES::ReceiptRuleSet
+    Condition: CreateReceiving
+    Properties:
+      RuleSetName: mailbridge-inbound
+
+  ReceiptRule:
+    Type: AWS::SES::ReceiptRule
+    Condition: CreateReceiving
+    DependsOn: InboundBucketPolicy
+    Properties:
+      RuleSetName: !Ref ReceiptRuleSet
+      Rule:
+        Name: mailbridge-store-raw
+        Enabled: true
+        ScanEnabled: true                 # adds X-SES-Spam-Verdict / X-SES-Virus-Verdict headers
+        TlsPolicy: Optional
+        Recipients: [!Ref DomainName]     # whole domain; mailbridge decides what to accept/route (config)
+        Actions:
+          - S3Action:
+              BucketName: !Ref InboundBucket
+              ObjectKeyPrefix: raw/
+
+  # ---------------------------------------------------------------- least-privilege IAM user for mailbridge
+  MailbridgeUser:
+    Type: AWS::IAM::User
+    Properties:
+      UserName: mailbridge
+      Policies:
+        - PolicyName: mailbridge-runtime
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: SendMail
+                Effect: Allow
+                Action: [ses:SendEmail, ses:SendRawEmail]
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:identity/${DomainName}"
+                  - !Sub "arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:configuration-set/${ConfigurationSetName}"
+              - Sid: ReadRawMail
+                Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub "${InboundBucket.Arn}/raw/*"
+              - Sid: AttachmentsReadWrite
+                Effect: Allow
+                Action: [s3:GetObject, s3:PutObject]
+                Resource: !Sub "${InboundBucket.Arn}/att/*"
+              - Sid: QueuesConsume
+                Effect: Allow
+                Action: [sqs:ReceiveMessage, sqs:DeleteMessage, sqs:ChangeMessageVisibility, sqs:GetQueueAttributes]
+                Resource: [!GetAtt InboundQueue.Arn, !GetAtt SesEventsQueue.Arn]
+
+Outputs:
+  # ---- DNS records to add in Cloudflare (DNS only / grey cloud). See docs/DNS.md
+  DkimName1: { Condition: CreateIdentityRes, Description: "CNAME name #1", Value: !GetAtt EmailIdentity.DkimDNSTokenName1 }
+  DkimValue1: { Condition: CreateIdentityRes, Description: "CNAME target #1", Value: !GetAtt EmailIdentity.DkimDNSTokenValue1 }
+  DkimName2: { Condition: CreateIdentityRes, Description: "CNAME name #2", Value: !GetAtt EmailIdentity.DkimDNSTokenName2 }
+  DkimValue2: { Condition: CreateIdentityRes, Description: "CNAME target #2", Value: !GetAtt EmailIdentity.DkimDNSTokenValue2 }
+  DkimName3: { Condition: CreateIdentityRes, Description: "CNAME name #3", Value: !GetAtt EmailIdentity.DkimDNSTokenName3 }
+  DkimValue3: { Condition: CreateIdentityRes, Description: "CNAME target #3", Value: !GetAtt EmailIdentity.DkimDNSTokenValue3 }
+  MailFromDomain: { Description: "Custom MAIL FROM domain: add MX and SPF TXT at this name", Value: !Sub "${MailFromSubdomain}.${DomainName}" }
+  MailFromMxValue: { Description: "MX record value for MailFromDomain (priority 10)", Value: !Sub "feedback-smtp.${AWS::Region}.amazonses.com" }
+  MailFromSpfValue: { Description: "TXT (SPF) record value for MailFromDomain", Value: "v=spf1 include:amazonses.com ~all" }
+  InboundMxValue: { Description: "MX value for the domain at CUTOVER ONLY (priority 10). Not needed to send.", Value: !Sub "inbound-smtp.${AWS::Region}.amazonaws.com" }
+  # ---- values for config/mailbridge.yaml
+  InboundBucketName: { Value: !Ref InboundBucket }
+  InboundQueueUrl: { Value: !Ref InboundQueue }
+  SesEventsQueueUrl: { Value: !Ref SesEventsQueue }
+  ConfigurationSet: { Value: !Ref ConfigurationSetName }
+  ReceiptRuleSetName: { Condition: CreateReceiving, Value: !Ref ReceiptRuleSet, Description: "Created but NOT active. Activation = inbound cutover." }
+  MailbridgeUserName: { Value: !Ref MailbridgeUser, Description: "Create an access key for this user in IAM console (docs/SETUP-AWS.md)" }
