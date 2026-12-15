@@ -1,6 +1,6 @@
 # Cloudflare path (default)
 
-Status: PLAN. Hermes builds the Worker, ingest endpoint and senders; nothing here is applied to a live zone until Mazin approves.
+Status: PLAN. Hermes builds the Worker, ingest endpoint and senders. Mazin approved (2026-12-15 20:00) Hermes applying ONLY: Email Routing on the test subdomain, the Email Worker deploy, and a NEW ingest hostname via a separate tunnel. The apex MX/SPF/DMARC, other records, Resend and the cutover need a separate okay.
 
 ## Architecture
 ~~~mermaid
@@ -36,5 +36,5 @@ Headers: `X-Mailbridge-Timestamp` (unix s), `X-Mailbridge-Signature` = hex HMAC-
 7. Test plan: send a 5 MB PDF from Gmail to `x@in.getzoro.com` -> event `email.received`, attachment sha256 equal; stop mailbridge, send again -> lands in R2/Queue, restart -> processed once; bad signature -> 401; replay -> no duplicate.
 8. Later, separately approved: apex MX -> Cloudflare Email Routing (cutover) with rollback to Resend's MX record.
 
-## Access Hermes needs from Mazin
-Cloudflare connector in Grok Bot, or a scoped API token in the vault (Zone: DNS Edit, Email Routing Rules Edit on getzoro.com; Account: Workers Scripts Edit, R2 Edit, Queues Edit, Email Routing Addresses Edit, Email Sending if listed). Plan type (Workers Paid?) and whether Email Sending shows in the dashboard.
+## Access
+Hermes uses the Cloudflare access already on its server (never printed). It verifies scopes first (Zone DNS read/edit, Email Routing, Workers Scripts) and reports any missing permission. Note: the cloudflared cert only covers tunnels and DNS CNAME routing, not Email Routing or Workers; those need an API token or wrangler login. Still needed from Mazin: the Workers Paid yes/no, whether Email Sending is available, and a later okay for the apex cutover.
