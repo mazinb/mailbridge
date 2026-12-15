@@ -9,6 +9,9 @@ Self-hosted, **Resend-compatible** email API for small projects. Send through yo
 - **Configurable:** accepted recipient domains/addresses, routes and webhook targets are all in one YAML file. Nothing is hardcoded.
 - MIT, TypeScript, Hono, Node >= 22.13 (uses built-in `node:sqlite`), Docker.
 
+## Cloudflare inbound (in progress)
+`worker/` holds a Cloudflare Email Worker (`mailbridge-inbound`) that forwards raw, HMAC-signed mail from CF Email Routing to this service's `/ingest/raw` — plan, limits and cutover steps in [docs/CLOUDFLARE.md](docs/CLOUDFLARE.md). Nothing deployed yet.
+
 ## Why S3, not SNS
 SES's SNS action caps the *whole message at 150 KB* and bigger mail bounces. mailbridge uses the S3 action and only gets a small "object created" event, so a 5 MB (or 35 MB) PDF just works. Because the Spark/server pulls from SQS, it can be offline for days (queue retention 14 days) without losing mail.
 
