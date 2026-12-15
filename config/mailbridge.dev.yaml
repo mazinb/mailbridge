@@ -10,7 +10,7 @@ send:
   allowed_from_domains: [example.com, "dev.example.com"]
 
 inbound:
-  accept: ["*@example.com"]
+  accept: ["*@example.com", "*@in.getzoro.com"]
   store: local
   local_dir: ./data/objects
 
