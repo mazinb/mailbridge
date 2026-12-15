@@ -5,6 +5,7 @@ import { adminRoutes } from "./api/admin.js";
 import { emailsRoutes } from "./api/emails.js";
 import { eventsRoutes } from "./api/events.js";
 import { receivingRoutes } from "./api/receiving.js";
+import { workflowRoutes } from "./api/workflows.js";
 
 /** Route order matters: `/emails/receiving` must be registered before `/emails/:id`. */
 export function createApp(ctx: Ctx): Hono {
@@ -19,6 +20,7 @@ export function createApp(ctx: Ctx): Hono {
   app.route("/", emailsRoutes(ctx));
   app.route("/", adminRoutes(ctx));
   app.route("/", eventsRoutes(ctx));
+  app.route("/", workflowRoutes(ctx));
   app.onError((err, c) => {
     ctx.log("unhandled error", { error: err.message });
     return c.json({ statusCode: 500, name: "application_error", message: "Internal error" }, 500);
