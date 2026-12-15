@@ -1,4 +1,5 @@
 import type { Ctx } from "../context.js";
+import { r2PullSourceFromCfg } from "./r2.js";
 import { startPollers } from "./sqs.js";
 
 /**
@@ -43,6 +44,8 @@ function buildSource(name: string, ctx: Ctx): InboundSource | null {
       return httpIngestSource();
     case "sqs":
       return sqsSource(ctx);
+    case "r2-pull":
+      return r2PullSourceFromCfg(ctx);
     default:
       return null;
   }
