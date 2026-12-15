@@ -1,0 +1,29 @@
+// mailbridge inbound Worker — Cloudflare Email Routing -> signed POST to mailbridge ingest.
+//
+// Bindings (no secret values live here; secrets are set with `wrangler secret put`,
+// see README.md):
+//   - R2 bucket  MAIL_BUCKET   (durable fallback store; create before enabling the fallback)
+//   - Queue      MAIL_QUEUE    (durable fallback notification; same)
+//   - var MAILBRIDGE_INGEST_URL  http://mailbridge-ingest.getzoro.com/ingest/raw
+//   - var MAILBRIDGE_FALLBACK_ENABLED  "false" until the R2 bucket + Queue exist;
+//     absent/other -> code default is ON, so keep the var pinned while disabled.
+//   - secret INGEST_SECRET  HMAC key shared with the mailbridge ingest endpoint
+//     (`wrangler secret put INGEST_SECRET`).
+{
+  $schema: "node_modules/wrangler/config-schema.json",
+  name: "mailbridge-inbound",
+  main: "src/index.ts",
+  compatibility_date: "2026-12-01",
+
+  // Plain vars only — never put secret values in this file (it is committed).
+  vars: {
+    MAILBRIDGE_INGEST_URL: "https://mailbridge-ingest.getzoro.com/ingest/raw",
+    // Fallback default in code is ON; pinned OFF here until R2 + Queues are approved.
+    MAILBRIDGE_FALLBACK_ENABLED: "false",
+  },
+
+  // Durable fallback storage. Uncomment once the bucket/queue are created
+  // (docs/CLOUDFLARE.md); the Worker only touches them when the fallback is on.
+  // r2_buckets: [{ binding = "MAIL_BUCKET", bucket_name = "mailbridge-raw" }],
+  // queues.producers: [{ binding = "MAIL_QUEUE", queue = "mailbridge-inbound-fallback" }],
+}
