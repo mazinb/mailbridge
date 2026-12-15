@@ -1,0 +1,10 @@
+# Dedicated tunnel for the mailbridge ingest endpoint ONLY (separate from llm-playground tunnel).
+tunnel: 36622475-2fdf-4cd9-9055-6c91c8801750
+credentials-file: /home/mazin/.cloudflared/36622475-2fdf-4cd9-9055-6c91c8801750.json
+ingress:
+  - hostname: mailbridge-ingest.getzoro.com
+    path: ^/ingest/raw/?$
+    service: http://127.0.0.1:8790
+  - hostname: mailbridge-ingest.getzoro.com
+    service: http_status:404
+  - service: http_status:404

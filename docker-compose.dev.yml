@@ -11,6 +11,7 @@ services:
       MAILBRIDGE_KEY_DEV: ${MAILBRIDGE_KEY_DEV:-dev-admin-changeMe}
       MAILBRIDGE_SESSION_SECRET: ${MAILBRIDGE_SESSION_SECRET:-dev-session-changeMe}
       MAILBRIDGE_FILE_SECRET: ${MAILBRIDGE_FILE_SECRET:-dev-file-changeMe}
+      INGEST_SECRET: ${INGEST_SECRET:-}
     ports:
       - "127.0.0.1:8790:8787" # loopback only; do not expose publicly
     volumes:

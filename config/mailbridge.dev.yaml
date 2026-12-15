@@ -17,6 +17,10 @@ inbound:
 api_keys:
   - { name: dev-admin, key_env: MAILBRIDGE_KEY_DEV, scopes: [admin] }
 
+# Signed raw-MIME ingest (shared secret with the mailbridge-inbound Worker); value via env
+ingest:
+  secret_env: INGEST_SECRET
+
 # Optional local webhook target for manual testing (unset = no deliveries).
 targets:
   sink: { url: "http://fakehook:8799/hook", secret_env: MAILBRIDGE_FILE_SECRET }
