@@ -3,7 +3,9 @@ import { bodyLimit } from "hono/body-limit";
 import type { Ctx } from "./context.js";
 import { adminRoutes } from "./api/admin.js";
 import { emailsRoutes } from "./api/emails.js";
+import { messagesRoutes } from "./api/messages.js";
 import { receivingRoutes } from "./api/receiving.js";
+import { uiRoutes } from "./ui/ui.js";
 
 /** Route order matters: `/emails/receiving` must be registered before `/emails/:id`. */
 export function createApp(ctx: Ctx): Hono {
@@ -16,7 +18,9 @@ export function createApp(ctx: Ctx): Hono {
   app.use("/emails*", bodyLimit({ maxSize: 56 * 1024 * 1024, onError: (c) => c.json({ statusCode: 413, name: "payload_too_large", message: "Body too large" }, 413) }));
   app.route("/", receivingRoutes(ctx));
   app.route("/", emailsRoutes(ctx));
+  app.route("/", messagesRoutes(ctx));
   app.route("/", adminRoutes(ctx));
+  app.route("/", uiRoutes(ctx));
   app.onError((err, c) => {
     ctx.log("unhandled error", { error: err.message });
     return c.json({ statusCode: 500, name: "application_error", message: "Internal error" }, 500);
