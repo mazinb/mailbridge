@@ -1,0 +1,25 @@
+import { Hono } from "hono";
+import { bodyLimit } from "hono/body-limit";
+import type { Ctx } from "./context.js";
+import { adminRoutes } from "./api/admin.js";
+import { emailsRoutes } from "./api/emails.js";
+import { receivingRoutes } from "./api/receiving.js";
+
+/** Route order matters: `/emails/receiving` must be registered before `/emails/:id`. */
+export function createApp(ctx: Ctx): Hono {
+  const app = new Hono();
+  app.get("/health", (c) => {
+    const pending = (ctx.db.prepare("SELECT COUNT(*) AS n FROM deliveries WHERE status='pending'").get() as { n: number }).n;
+    const failed = (ctx.db.prepare("SELECT COUNT(*) AS n FROM deliveries WHERE status='failed'").get() as { n: number }).n;
+    return c.json({ ok: true, version: "0.1.0", send_provider: ctx.cfg.send.provider, deliveries: { pending, failed } });
+  });
+  app.use("/emails*", bodyLimit({ maxSize: 56 * 1024 * 1024, onError: (c) => c.json({ statusCode: 413, name: "payload_too_large", message: "Body too large" }, 413) }));
+  app.route("/", receivingRoutes(ctx));
+  app.route("/", emailsRoutes(ctx));
+  app.route("/", adminRoutes(ctx));
+  app.onError((err, c) => {
+    ctx.log("unhandled error", { error: err.message });
+    return c.json({ statusCode: 500, name: "application_error", message: "Internal error" }, 500);
+  });
+  return app;
+}
