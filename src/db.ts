@@ -47,11 +47,56 @@ CREATE TABLE IF NOT EXISTS email_tags (
 CREATE INDEX IF NOT EXISTS idx_wfruns_workflow ON workflow_runs(workflow, ts);
 `;
 
+/** Columns added after the initial schema. ALTERs are guarded so migrate() is idempotent. */
+const INBOUND_EXTRA_COLUMNS: [string, string][] = [
+  ["read_at", "TEXT"],
+  ["thread_key", "TEXT"],
+  ["deleted_at", "TEXT"],
+];
+
+/** SQLite FTS5 index over inbound subject/from/text, kept in sync by triggers. */
+const FTS_SCHEMA = `
+CREATE VIRTUAL TABLE IF NOT EXISTS inbound_fts USING fts5(subject, from_addr, text, content='inbound', content_rowid='rowid');
+CREATE TRIGGER IF NOT EXISTS inbound_fts_insert AFTER INSERT ON inbound BEGIN
+  INSERT INTO inbound_fts(rowid, subject, from_addr, text) VALUES (new.rowid, new.subject, new.from_addr, new.text);
+END;
+CREATE TRIGGER IF NOT EXISTS inbound_fts_delete AFTER DELETE ON inbound BEGIN
+  INSERT INTO inbound_fts(inbound_fts, rowid, subject, from_addr, text) VALUES ('delete', old.rowid, old.subject, old.from_addr, old.text);
+END;
+CREATE TRIGGER IF NOT EXISTS inbound_fts_update AFTER UPDATE ON inbound BEGIN
+  INSERT INTO inbound_fts(inbound_fts, rowid, subject, from_addr, text) VALUES ('delete', old.rowid, old.subject, old.from_addr, old.text);
+  INSERT INTO inbound_fts(rowid, subject, from_addr, text) VALUES (new.rowid, new.subject, new.from_addr, new.text);
+END;
+`;
+
+/** Normalize a subject into a thread key: strip re:/fwd: prefixes and collapse whitespace. */
+export function threadKeyFor(subject: string | null | undefined): string {
+  return (subject ?? "").toLowerCase().replace(/^(re|fwd?|aw)(\[\d+\])?\s*:/g, "").trim().replace(/\s+/g, " ");
+}
+
+/** Idempotent schema evolution: extra columns, FTS index + backfill. Safe to run on every boot and repeatedly. */
+export function migrate(db: Db): void {
+  const cols = new Set((db.prepare("PRAGMA table_info(inbound)").all() as { name: string }[]).map((c) => c.name));
+  for (const [name, type] of INBOUND_EXTRA_COLUMNS) {
+    if (!cols.has(name)) db.exec(`ALTER TABLE inbound ADD COLUMN ${name} ${type}`);
+  }
+  const ftsMissing = !db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbound_fts'").get();
+  db.exec(FTS_SCHEMA);
+  if (ftsMissing) db.exec("INSERT INTO inbound_fts(inbound_fts) VALUES('rebuild')");
+  // Backfill thread keys for rows imported before the column existed.
+  const rows = db.prepare("SELECT id, subject FROM inbound WHERE thread_key IS NULL").all() as { id: string; subject: string | null }[];
+  if (rows.length) {
+    const upd = db.prepare("UPDATE inbound SET thread_key=? WHERE id=?");
+    for (const r of rows) upd.run(threadKeyFor(r.subject), r.id);
+  }
+}
+
 export function openDb(path: string): Db {
   if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
   const db = new DatabaseSync(path);
   db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;");
   db.exec(SCHEMA);
+  migrate(db);
   return db;
 }
 
