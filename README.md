@@ -48,8 +48,50 @@ Docker: `docker compose up -d --build` (see `docker-compose.yml`).
 | `inbound.sources` | inbound sources to start: `http-ingest` (default; `POST /ingest/raw`), `sqs` (SES S3->SQS pollers), `r2-pull` |
 | `inbound.r2_pull` | for `r2-pull`: `endpoint`, `bucket`, `prefix`, `access_key_id_env`, `secret_access_key_env`, `interval_seconds`, `delete_after_process` |
 | `ingest.*` | `POST /ingest/raw`: `secret_env` (default `INGEST_SECRET`), `timestamp_skew_seconds` (300), `max_body_bytes` (25 MiB), `rate_limit_per_minute` (120) |
+| `workflows.dir`, `workflows.command_allowlist` | rules-engine workflow YAML dir (default `config/workflows`) and allowed roots for `command` scripts |
 
 `${ENV_VAR}` placeholders in the YAML are expanded at load. Restart to reload (hot reload is on the roadmap).
+
+## Events (Phase C.1)
+Every lifecycle step is recorded in the `events` table and published on an in-process bus:
+
+`email.received | email.ignored | email.quarantined` (inbound), `email.sent` (send API), `email.delivered | email.bounced | email.complained | email.delayed` (SES), `delivery.failed` (webhook retries exhausted).
+
+| Endpoint (admin scope) | Meaning |
+|---|---|
+| `GET /v1/events?type=&since=&limit=` | filter the log (newest first, `limit` <= 500) |
+| `GET /v1/events/{id}` | one event |
+| `GET /v1/events/stream[?type=]` | live Server-Sent Events feed |
+
+## Workflow rules engine (Phase C.2)
+YAML files in `workflows.dir` react to bus events. See `config/workflows.example/` (`pdf-to-zoro-ingest`, `forward-to-hermes`).
+
+```yaml
+name: my-rule            # unique
+enabled: true
+on: [email.received]     # event types
+when:                    # all optional; AND semantics
+  to: ["hermes@*"]       # globs on recipients (to+cc)
+  from: ["*@bank.example"]
+  subject: "invoice|receipt"   # case-insensitive regex
+  has_attachment: true
+  attachment_mime: [application/pdf]
+  attachment_ext: [".pdf"]
+  size_min: 0            # bytes; size_max likewise
+actions:
+  - { type: webhook, url: https://..., secret_env: NAME, retries: 3, backoff_ms: 500 }  # no template = ingest payload shape
+  - { type: command, script: /opt/x.sh, timeout_ms: 30000 }    # JSON {event, workflow} on stdin; path must be under command_allowlist
+  - { type: a2a, url_env: U, token_file_env: T, message: "...", dry_run: true }
+  - { type: send, to: "team@getzoro.com", subject: "...", text: "..." }  # recipients: @getzoro.com / mazin.biviji1@gmail.com only
+  - { type: tag, tag: pdf }
+```
+Actions retry with exponential backoff (`retries`, `backoff_ms`); `{{event.a.b}}` placeholders render from the event. Every action run lands in `workflow_runs` (`ok` / `failed` / `dry-run`, attempts, error).
+
+| Endpoint (admin scope) | Meaning |
+|---|---|
+| `GET /v1/workflows` | loaded workflows |
+| `POST /v1/workflows/{name}/test` | dry-run a sample event `{type, email_id?, subject?, data?}`; never fires actions for real |
+| `GET /v1/workflow-runs?workflow=&limit=` | run history |
 
 ## Inbound webhook
 ```json
@@ -82,7 +124,7 @@ No API key needed — the HMAC authenticates the caller. Bodies over 25 MiB get 
 | `scheduled_at`, templates, audiences/contacts, domains API | no |
 | `email.received` webhook | yes (+ extra fields) |
 | `GET /emails/receiving`, `/{id}`, `/{id}/attachments`, `/{id}/attachments/{aid}` | yes (`download_url` valid 1 h) |
-| `email.delivered/bounced/complained` webhooks | not yet (events update status + suppression list) |
+| `email.delivered/bounced/complained` webhooks | delivered to the local event bus/workflows; external webhooks via a `webhook` workflow action |
 | Error shape `{statusCode,name,message}` | yes |
 | npm `resend` SDK | works by setting `RESEND_BASE_URL` (verify for your SDK version) |
 
@@ -95,6 +137,8 @@ No API key needed — the HMAC authenticates the caller. Bodies over 25 MiB get 
 - [ ] Hot config reload (SIGHUP); admin CLI to create endpoints/secrets
 - [ ] Outbound event webhooks (`email.delivered/bounced/complained`) + bounce-rate alert
 - [ ] Per-key rate limiting; `scheduled_at`; SMTP-relay sender adapter (R2/queue inbound sources and the signed raw-ingest endpoint shipped 2026-12: `inbound.sources`)
+- [ ] Hot config reload (SIGHUP) for mailbridge.yaml and workflows; admin CLI to create endpoints/secrets
+- [ ] Per-key rate limiting; `scheduled_at`; SMTP-relay sender adapter; Cloudflare Email Worker -> R2 inbound source
 - [ ] LMTP target (deliver to a local Stalwart mailbox for agents)
 - [ ] CI (GitHub Actions), published Docker image
 

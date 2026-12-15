@@ -41,6 +41,9 @@ CREATE TABLE IF NOT EXISTS workflow_runs (
   id INTEGER PRIMARY KEY AUTOINCREMENT, workflow TEXT NOT NULL, event_id TEXT, event_type TEXT NOT NULL,
   action TEXT, status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, error TEXT, ts TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS email_tags (
+  email_id TEXT NOT NULL, tag TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY (email_id, tag)
+);
 CREATE INDEX IF NOT EXISTS idx_wfruns_workflow ON workflow_runs(workflow, ts);
 `;
 

@@ -140,6 +140,15 @@ export const ConfigSchema = z.object({
     .default({ secret_env: "INGEST_SECRET", timestamp_skew_seconds: 300, max_body_bytes: 26214400, rate_limit_per_minute: 120 }),
   targets: z.record(z.string(), Target).default({}),
   routes: z.array(Route).default([]),
+  /** Rules-engine workflows (Phase C.2): YAML files loaded from `dir`, driven by the event bus. */
+  workflows: z
+    .object({
+      /** Directory of workflow YAML files. */
+      dir: z.string().default("config/workflows"),
+      /** Allowed roots for `command` action scripts; empty = any path. */
+      command_allowlist: z.array(z.string()).default([]),
+    })
+    .default({ dir: "config/workflows", command_allowlist: [] }),
 });
 
 export type Config = z.infer<typeof ConfigSchema>;

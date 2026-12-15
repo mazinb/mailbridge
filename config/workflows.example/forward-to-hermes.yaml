@@ -1,0 +1,13 @@
+# Hand inbound mail for hermes@*/agent@* to the Hermes agent via A2A.
+# dry_run: true -> runs are recorded but nothing is POSTed; flip to false to go live.
+name: forward-to-hermes
+enabled: true
+on: [email.received]
+when:
+  to: ["hermes@*", "agent@*"]
+actions:
+  - type: a2a
+    url_env: HERMES_A2A_URL
+    token_file_env: HERMES_A2A_TOKEN_FILE
+    message: "Email {{event.id}} | from {{event.data.from}} | subject: {{event.subject}}"
+    dry_run: true
