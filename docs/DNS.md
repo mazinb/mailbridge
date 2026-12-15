@@ -1,5 +1,7 @@
 # DNS changes for getzoro.com (Cloudflare) - PREPARED, NOT APPLIED
 
+> **Default path is Cloudflare (docs/CLOUDFLARE.md): test on a subdomain with Cloudflare Email Routing, apex untouched.** The records below are for the OPTIONAL AWS/SES path only.
+
 Nothing here has been applied. Mazin approves; records are **DNS only (grey cloud)**. Replace `<...>` with values from the CloudFormation stack **Outputs** tab. Everything in section A is additive and keeps Resend working.
 
 ## Current state (checked 2026-12-15 via public DNS)

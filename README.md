@@ -1,15 +1,15 @@
 # mailbridge
 
-Self-hosted, **Resend-compatible** email API for small projects. Send through your own SES account, receive mail into S3, and get **signed webhooks that include attachment download URLs**. Switching an app from Resend is a base-URL + key change.
+Self-hosted, **Resend-compatible** email API for small projects. **Default stack: Cloudflare Email Routing (+ a small Email Worker) for inbound, a pluggable sender for outbound, mailbridge on your own server.** Get **signed webhooks that include attachment download URLs**. Switching an app from Resend is a base-URL + key change. AWS (SES/S3/SQS) is an optional alternative.
 
-- **Send:** `POST /emails` (Resend request/response shape) -> SES v2 raw MIME (attachments, custom headers, idempotency key).
-- **Receive:** SES receipt rule -> S3 (raw MIME, any size up to SES's 40 MB) -> S3 event -> SQS -> mailbridge parses with [mailparser](https://github.com/nodemailer/mailparser), extracts attachments, stores an index in SQLite.
+- **Send:** `POST /emails` (Resend request/response shape) -> pluggable sender: Cloudflare Email Sending (default, beta), generic SMTP relay, or Amazon SES (optional). Adapters marked *planned* below are being added.
+- **Receive:** Cloudflare Email Routing -> Email Worker (*planned*, `worker/`) POSTs the raw MIME, HMAC-signed, to `POST /ingest/raw` (R2/Queue fallback when your server is down); or SES -> S3 -> SQS (optional). mailbridge parses with [mailparser](https://github.com/nodemailer/mailparser), extracts attachments, indexes in SQLite.
 - **Deliver:** Svix-compatible signed `email.received` webhooks (same shape as Resend, plus `text`, `html`, `sha256` and `download_url` per attachment), exponential-backoff retries (8 tries over ~2 days), replay endpoint.
 - **Read API:** `GET /emails/receiving/*` like Resend's, so code that fetches attachments only needs a new base URL.
 - **Configurable:** accepted recipient domains/addresses, routes and webhook targets are all in one YAML file. Nothing is hardcoded.
 - MIT, TypeScript, Hono, Node >= 22.13 (uses built-in `node:sqlite`), Docker.
 
-## Why S3, not SNS
+## AWS path only: why S3, not SNS
 SES's SNS action caps the *whole message at 150 KB* and bigger mail bounces. mailbridge uses the S3 action and only gets a small "object created" event, so a 5 MB (or 35 MB) PDF just works. Because the Spark/server pulls from SQS, it can be offline for days (queue retention 14 days) without losing mail.
 
 ## Quickstart (local, no AWS)
@@ -25,12 +25,15 @@ curl -s localhost:8787/emails -H "Authorization: Bearer $MAILBRIDGE_KEY_ZORO" -H
 ```
 Docker: `docker compose up -d --build` (see `docker-compose.yml`).
 
-## Production (AWS)
-1. Deploy `infra/cloudformation.yaml` in your SES region (default `ap-northeast-1`) and follow [docs/SETUP-AWS.md](docs/SETUP-AWS.md): SES identity + DKIM + MAIL FROM, S3, SQS (+DLQ), SES event pipeline, least-privilege IAM user. It never activates the receipt rule set or touches DNS.
-2. Add DNS records ([docs/DNS.md](docs/DNS.md)).
-3. Request SES production access, create an access key for the `mailbridge` user, put it in `.env`.
-4. Fill `config/mailbridge.yaml` from the stack outputs and run the container.
-5. When ready to receive: activate the rule set (`aws ses set-active-receipt-rule-set --rule-set-name mailbridge-inbound`) and point the domain's MX at `inbound-smtp.<region>.amazonaws.com`.
+## Production (default: Cloudflare + your server)
+Status: the Cloudflare Worker, `/ingest/raw` and the Cloudflare/SMTP senders are being built (see roadmap); the AWS path below it already exists. Full plan and the exact Cloudflare changes: [docs/CLOUDFLARE.md](docs/CLOUDFLARE.md).
+1. Run mailbridge on your server (Docker, bound to localhost) and expose only the ingest path through a tunnel (e.g. cloudflared).
+2. **Test on a subdomain first** (e.g. `in.example.com`), never the apex MX of a live domain: enable Email Routing for the subdomain, catch-all rule -> the Email Worker, set the Worker secrets (`INGEST_SECRET`, `MAILBRIDGE_INGEST_URL`).
+3. Pick a sender: `cloudflare` (Email Sending, needs the Workers Paid plan to send to arbitrary recipients), `smtp` (any relay), or `ses`.
+4. Cut over the apex MX to Cloudflare Email Routing only after the subdomain passes the test plan.
+
+### Optional: AWS (SES + S3 + SQS)
+Deploy `infra/cloudformation.yaml` and follow [docs/SETUP-AWS.md](docs/SETUP-AWS.md), then [docs/DNS.md](docs/DNS.md). To receive: activate the rule set (`aws ses set-active-receipt-rule-set --rule-set-name mailbridge-inbound`) and point MX at `inbound-smtp.<region>.amazonaws.com`.
 
 ## Configuration (`config/mailbridge.yaml`)
 | Key | Meaning |
@@ -79,6 +82,9 @@ Headers: `svix-id` (= `email_id`, stable across retries), `svix-timestamp`, `svi
 - Hard bounces and complaints are suppressed automatically; sends to suppressed addresses return `suppressed` without calling SES.
 
 ## Roadmap
+- [ ] `worker/` Cloudflare Email Worker (HMAC-signed POST + R2/Queue fallback) and `POST /ingest/raw`
+- [ ] Sender adapters: Cloudflare Email Sending, generic SMTP (SES stays optional)
+- [ ] Inbox web UI, events table + bus (`email.received/sent/bounced...`), YAML workflow engine
 - [ ] Hot config reload (SIGHUP); admin CLI to create endpoints/secrets
 - [ ] Outbound event webhooks (`email.delivered/bounced/complained`) + bounce-rate alert
 - [ ] Per-key rate limiting; `scheduled_at`; SMTP-relay sender adapter; Cloudflare Email Worker -> R2 inbound source

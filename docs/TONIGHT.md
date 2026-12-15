@@ -1,13 +1,13 @@
-# Tonight checklist (Mazin only; about 20 minutes)
+# Tonight checklist (Mazin only; about 15 minutes)
 
-Do in this order. Nothing here sends mail or changes your live email yet.
+No AWS. Default stack is Cloudflare + your Spark. Nothing here changes live email; every Cloudflare change is applied only after you say OK.
 
-1. **Log into AWS, look around (3 min).** Console -> region **Tokyo (ap-northeast-1)** -> *SES -> Identities*: is `getzoro.com` there? *SES -> Account dashboard*: sandbox or production? *SES -> Email receiving*: any rule set marked Active? Tell me the three answers (screenshot is fine).
-2. **Screenshot Resend (3 min).** Resend dashboard -> **Webhooks** (the endpoint URLs) and **Domains** (region, status). Send both here. This finds the standalone hook.
-3. **Deploy the stack (5 min).** *CloudFormation -> Create stack -> Upload a template file* -> `infra/cloudformation.yaml` from https://github.com/mazinb/mailbridge -> name `mailbridge`, defaults (set **CreateIdentity=false** only if step 1 showed getzoro.com already exists) -> tick the IAM acknowledgement -> Submit. When `CREATE_COMPLETE`, send me a screenshot of the **Outputs** tab (no secrets in it). Details: docs/SETUP-AWS.md.
-4. **Request SES production access (3 min).** *SES -> Account dashboard -> Request production access*; paste the text from docs/SETUP-AWS.md section 3. Approval takes about a day.
-5. **Create the access key (3 min).** *IAM -> Users -> mailbridge -> Security credentials -> Create access key -> Application running outside AWS*. Save both values in the **Grok Bot vault** (do not paste in chat), then tell me "key saved".
-6. **DNS (5 min, can wait until after 3).** Say "DNS ok" and I will give you the exact record list from the stack outputs (docs/DNS.md section A, additive only; Resend keeps working). Pick a Gmail address for DMARC reports.
-7. **Optional (1 min).** If you want me to read your Vercel projects/env names, open the Vercel approval link when I send it (expires in 10 minutes, so only do it when you are at the computer).
+1. **Screenshot Resend (3 min).** Resend dashboard -> **Webhooks** (endpoint URLs) and **Domains** (region, status). Send both here. This finds the real inbound hook.
+2. **Give access to Cloudflare (5 min).** Easiest: connect the **Cloudflare connector** in Grok Bot. Otherwise create a scoped API token (Cloudflare dashboard -> My Profile -> API Tokens -> Create custom token; zone getzoro.com: DNS Edit, Email Routing Rules Edit; account: Workers Scripts Edit, R2 Edit, Queues Edit, Email Routing Addresses Edit, plus Email Sending if listed) and save it in the **Grok Bot vault**. Do not paste it in chat.
+3. **Check your Cloudflare plan (2 min).** Workers & Pages -> Plans: are you on **Workers Paid** ($5/mo)? Paid is needed to send mail to anyone and gives the Worker CPU headroom. Tell me yes/no.
+4. **Check Email Sending (2 min).** In the dashboard look for **Email Sending (beta)** / Email Service. Tell me whether it is available on your account (screenshot is fine).
+5. **Pick the test subdomain (1 min).** Default **in.getzoro.com**. Say "OK" or give another name. This keeps the apex MX (Resend's) untouched.
+6. **Say "OK apply test setup" when ready.** Only then does Hermes enable Email Routing on that subdomain, create the Worker/R2/Queue and the tunnel hostname. Until then it only prepares code, wrangler config and the change list.
+7. **Optional (1 min).** Open the Vercel approval link when I send it (10 min expiry) if you want me to read your Vercel project names.
 
-Not tonight: switching incoming mail to your own AWS (the cutover); that is a separate step with its own approval.
+Dropped: all AWS steps. AWS (SES) remains an optional sender/receiver later (docs/SETUP-AWS.md).

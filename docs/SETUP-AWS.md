@@ -1,4 +1,6 @@
-# AWS setup (console steps)
+# AWS setup (console steps) - OPTIONAL
+
+> Mazin dropped AWS on 2026-12-15. The default path is Cloudflare (see [CLOUDFLARE.md](CLOUDFLARE.md)). Keep this only if you later want SES as sender/receiver.
 
 Region used everywhere: **Asia Pacific (Tokyo) `ap-northeast-1`**. Nothing here sends or receives mail until you add DNS (docs/DNS.md) and, for inbound, activate the rule set (cutover). Cost at low volume: well under US$1/month.
 
