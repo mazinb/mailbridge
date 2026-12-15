@@ -9,6 +9,7 @@
   },
   "scripts": {
     "dev": "tsx watch src/index.ts",
+    "dev:inject": "tsx src/dev/cli.ts",
     "build": "tsc -p tsconfig.json && cp -r src/ui/static dist/ui/",
     "start": "node dist/index.js",
     "typecheck": "tsc -p tsconfig.json --noEmit",

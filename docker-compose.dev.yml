@@ -1,0 +1,20 @@
+# Dev compose: local inbound testing with the raw-.eml injector. Never exposed beyond loopback.
+# Up: docker compose -f docker-compose.dev.yml up -d --build
+# Inject: cat msg.eml | curl --data-binary @- -H "Authorization: Bearer $MAILBRIDGE_KEY_DEV" http://127.0.0.1:8790/dev/inbound
+# Or from inside the container: npm run dev:inject -- file.eml
+services:
+  mailbridge-dev:
+    build: .
+    init: true
+    environment:
+      MAILBRIDGE_CONFIG: /config/mailbridge.dev.yaml
+      MAILBRIDGE_KEY_DEV: ${MAILBRIDGE_KEY_DEV:-dev-admin-changeMe}
+      MAILBRIDGE_SESSION_SECRET: ${MAILBRIDGE_SESSION_SECRET:-dev-session-changeMe}
+      MAILBRIDGE_FILE_SECRET: ${MAILBRIDGE_FILE_SECRET:-dev-file-changeMe}
+    ports:
+      - "127.0.0.1:8790:8787" # loopback only; do not expose publicly
+    volumes:
+      - ./data:/app/data
+      - ./config:/config:ro
+    mem_limit: 256m
+    restart: unless-stopped
