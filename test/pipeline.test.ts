@@ -7,6 +7,7 @@ import { createApp } from "../src/app.js";
 import { parseConfig } from "../src/config.js";
 import type { Ctx } from "../src/context.js";
 import { openDb } from "../src/db.js";
+import { EventBus } from "../src/events/bus.js";
 import { deliverDue } from "../src/inbound/dispatch.js";
 import { processRawObject } from "../src/inbound/process.js";
 import { LocalStore } from "../src/inbound/store.js";
@@ -31,7 +32,7 @@ routes:
   const dir = mkdtempSync(join(tmpdir(), "mb-"));
   const store = new LocalStore(dir, "http://mb.test", "file-secret");
   const sender = new LogSender();
-  const ctx: Ctx = { cfg, db: openDb(":memory:"), store, sender, env: { APP_KEY: "mb_test", HOOK_SECRET: SECRET }, fetch: fetchImpl, log: () => {} };
+  const ctx: Ctx = { cfg, db: openDb(":memory:"), store, sender, bus: new EventBus(), env: { APP_KEY: "mb_test", HOOK_SECRET: SECRET }, fetch: fetchImpl, log: () => {} };
   return { ctx, store, sender };
 }
 

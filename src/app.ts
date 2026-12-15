@@ -3,6 +3,7 @@ import { bodyLimit } from "hono/body-limit";
 import type { Ctx } from "./context.js";
 import { adminRoutes } from "./api/admin.js";
 import { emailsRoutes } from "./api/emails.js";
+import { eventsRoutes } from "./api/events.js";
 import { receivingRoutes } from "./api/receiving.js";
 import { ingestRoutes } from "./ingest/routes.js";
 
@@ -19,6 +20,7 @@ export function createApp(ctx: Ctx): Hono {
   app.route("/", receivingRoutes(ctx));
   app.route("/", emailsRoutes(ctx));
   app.route("/", adminRoutes(ctx));
+  app.route("/", eventsRoutes(ctx));
   app.onError((err, c) => {
     ctx.log("unhandled error", { error: err.message });
     return c.json({ statusCode: 500, name: "application_error", message: "Internal error" }, 500);

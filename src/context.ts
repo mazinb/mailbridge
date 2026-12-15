@@ -1,3 +1,4 @@
+import type { EventBus } from "./events/bus.js";
 import type { Config } from "./config.js";
 import type { Db } from "./db.js";
 import type { ObjectStore } from "./inbound/store.js";
@@ -8,6 +9,7 @@ export interface Ctx {
   db: Db;
   store: ObjectStore;
   sender: Sender;
+  bus: EventBus;
   env: NodeJS.ProcessEnv;
   fetch: typeof fetch;
   log: (msg: string, extra?: Record<string, unknown>) => void;
