@@ -81,6 +81,13 @@ Headers: `svix-id` (= `email_id`, stable across retries), `svix-timestamp`, `svi
 - State is one SQLite file (`./data`); back it up (`sqlite3 .backup`). Raw mail/attachments live in S3 (30-day lifecycle by default).
 - Hard bounces and complaints are suppressed automatically; sends to suppressed addresses return `suppressed` without calling SES.
 
+## Dev inbound injector (feat/dev-injector)
+
+- `npm run dev:inject -- [--config path] file.eml [...]` — store raw messages through the real inbound pipeline with `send.provider: log` (no network). Requires `inbound.store: local` (as in `config/mailbridge.dev.yaml`).
+- `POST /dev/inbound` (admin key, raw `.eml` body) — same pipeline over HTTP; requires local store, 409 otherwise.
+- `docker-compose.dev.yml` — dev server on **127.0.0.1:8790** (loopback only, `mem_limit: 256m`, `./data` volume, builds the existing Dockerfile, config `config/mailbridge.dev.yaml`). `docker compose -f docker-compose.dev.yml up -d --build`, then e.g. `curl --data-binary @msg.eml -H "Authorization: Bearer $MAILBRIDGE_KEY_DEV" http://127.0.0.1:8790/dev/inbound`.
+- Test fixtures in `test/fixtures/` (`plain.eml`, `pdf-5mb.eml` ~5 MiB attachment, `inline-image.eml`); regenerate with `node test/fixtures/gen-fixtures.mjs`.
+
 ## Roadmap
 - [ ] Hot config reload (SIGHUP); admin CLI to create endpoints/secrets
 - [ ] Outbound event webhooks (`email.delivered/bounced/complained`) + bounce-rate alert
