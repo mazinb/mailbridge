@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { simpleParser, type ParsedMail } from "mailparser";
 import type { Ctx } from "../context.js";
-import { nowIso } from "../db.js";
+import { nowIso, threadKeyFor } from "../db.js";
 import { acceptedRecipients, resolveTargets } from "../match.js";
 
 
@@ -75,6 +75,7 @@ export async function processRawObject(ctx: Ctx, key: string): Promise<ProcessRe
     parsed.subject ?? "", text.value, html.value, text.truncated || html.truncated ? 1 : 0, raw.length, JSON.stringify(verdicts), status, now,
     (parsed.date ?? new Date()).toISOString(),
   );
+  ctx.db.prepare("UPDATE inbound SET thread_key=? WHERE id=?").run(threadKeyFor(parsed.subject), emailId);
 
   for (const [i, a] of parsed.attachments.entries()) {
     const id = "att_" + randomUUID().replace(/-/g, "");
