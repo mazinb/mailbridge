@@ -42,6 +42,9 @@ Docker: `docker compose up -d --build` (see `docker-compose.yml`).
 | `targets.<name>` | `type: webhook` (Svix-signed Resend-style) or `ingest` (Bearer, normalized body); `url`, `secret_env`, `inline_max_bytes` |
 | `routes[]` | `match.to` / `not_to` / `from` patterns -> `targets[]`; `stop: true` ends evaluation |
 | `aws.*` | region, bucket, prefixes, inbound/events queue URLs, SES configuration set |
+| `inbound.sources` | inbound sources to start: `http-ingest` (default; `POST /ingest/raw`), `sqs` (SES S3->SQS pollers), `r2-pull` |
+| `inbound.r2_pull` | for `r2-pull`: `endpoint`, `bucket`, `prefix`, `access_key_id_env`, `secret_access_key_env`, `interval_seconds`, `delete_after_process` |
+| `ingest.*` | `POST /ingest/raw`: `secret_env` (default `INGEST_SECRET`), `timestamp_skew_seconds` (300), `max_body_bytes` (25 MiB), `rate_limit_per_minute` (120) |
 
 `${ENV_VAR}` placeholders in the YAML are expanded at load. Restart to reload (hot reload is on the roadmap).
 
@@ -57,6 +60,13 @@ Docker: `docker compose up -d --build` (see `docker-compose.yml`).
                        "content_id": null, "size": 5242880, "sha256": "hex", "download_url": "https://...presigned (24 h)" } ] } }
 ```
 Headers: `svix-id` (= `email_id`, stable across retries), `svix-timestamp`, `svix-signature` (`v1,<base64 HMAC-SHA256 of "id.timestamp.body">`, key = base64 part of `whsec_...`). Existing Svix/Resend verifiers work unchanged. Handlers should dedupe on `svix-id`.
+
+## Raw ingest (`POST /ingest/raw`)
+For fronting workers (e.g. Cloudflare Email Worker -> R2/Worker) to push raw MIME directly. Headers:
+- `X-Mailbridge-Timestamp`: unix seconds; rejected when more than `ingest.timestamp_skew_seconds` (300) from server time
+- `X-Mailbridge-Signature`: hex HMAC-SHA256 of `${timestamp}:${sha256hex(body)}` (canonical string defined in `src/ingest/sign.ts` — the signer must use exactly `timestamp` COLON `sha256hex`, no spaces)
+
+No API key needed — the HMAC authenticates the caller. Bodies over 25 MiB get `413`; per-IP rate limit applies (`429`). Idempotent per `sha256(body)`: replays return the original result with `200` and `"idempotent": true`. Success stores the raw object (`raw/ingest/<sha256>`) and runs the normal parse -> routes -> webhook-deliveries pipeline; response is `{email_id, status, deliveries, idempotent}`.
 
 ## Resend compatibility
 | Resend feature | Status |
@@ -81,7 +91,7 @@ Headers: `svix-id` (= `email_id`, stable across retries), `svix-timestamp`, `svi
 ## Roadmap
 - [ ] Hot config reload (SIGHUP); admin CLI to create endpoints/secrets
 - [ ] Outbound event webhooks (`email.delivered/bounced/complained`) + bounce-rate alert
-- [ ] Per-key rate limiting; `scheduled_at`; SMTP-relay sender adapter; Cloudflare Email Worker -> R2 inbound source
+- [ ] Per-key rate limiting; `scheduled_at`; SMTP-relay sender adapter (R2/queue inbound sources and the signed raw-ingest endpoint shipped 2026-12: `inbound.sources`)
 - [ ] LMTP target (deliver to a local Stalwart mailbox for agents)
 - [ ] CI (GitHub Actions), published Docker image
 
