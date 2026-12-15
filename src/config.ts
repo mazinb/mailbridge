@@ -93,6 +93,19 @@ export const ConfigSchema = z.object({
       sources: ["http-ingest"],
     }),
   api_keys: z.array(ApiKey).default([]),
+  /** Signed raw-MIME ingestion (`POST /ingest/raw`); the secret is shared with the signing worker. */
+  ingest: z
+    .object({
+      /** Env var holding the shared HMAC-SHA256 ingest secret. */
+      secret_env: z.string().default("INGEST_SECRET"),
+      /** Reject when |now - X-Mailbridge-Timestamp| exceeds this many seconds. */
+      timestamp_skew_seconds: z.number().int().positive().default(300),
+      /** Maximum accepted raw body size. */
+      max_body_bytes: z.number().int().positive().default(25 * 1024 * 1024),
+      /** Per-client-IP fixed-window cap (requests/minute). */
+      rate_limit_per_minute: z.number().int().positive().default(120),
+    })
+    .default({ secret_env: "INGEST_SECRET", timestamp_skew_seconds: 300, max_body_bytes: 26214400, rate_limit_per_minute: 120 }),
   targets: z.record(z.string(), Target).default({}),
   routes: z.array(Route).default([]),
 });

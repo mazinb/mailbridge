@@ -4,6 +4,7 @@ import type { Ctx } from "./context.js";
 import { adminRoutes } from "./api/admin.js";
 import { emailsRoutes } from "./api/emails.js";
 import { receivingRoutes } from "./api/receiving.js";
+import { ingestRoutes } from "./ingest/routes.js";
 
 /** Route order matters: `/emails/receiving` must be registered before `/emails/:id`. */
 export function createApp(ctx: Ctx): Hono {
@@ -14,6 +15,7 @@ export function createApp(ctx: Ctx): Hono {
     return c.json({ ok: true, version: "0.1.0", send_provider: ctx.cfg.send.provider, deliveries: { pending, failed } });
   });
   app.use("/emails*", bodyLimit({ maxSize: 56 * 1024 * 1024, onError: (c) => c.json({ statusCode: 413, name: "payload_too_large", message: "Body too large" }, 413) }));
+  if (ctx.cfg.inbound.sources.includes("http-ingest")) app.route("/", ingestRoutes(ctx));
   app.route("/", receivingRoutes(ctx));
   app.route("/", emailsRoutes(ctx));
   app.route("/", adminRoutes(ctx));
