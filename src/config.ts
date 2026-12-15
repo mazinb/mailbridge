@@ -79,6 +79,8 @@ export const ConfigSchema = z.object({
       file_signing_secret_env: z.string().default("MAILBRIDGE_FILE_SECRET"),
       /** Quarantine mail with SES spam/virus verdict FAIL (stored, not delivered). */
       quarantine_failed_verdicts: z.boolean().default(true),
+      /** Enabled inbound sources: `http-ingest` | `r2-pull` | `sqs`. */
+      sources: z.array(z.string()).default(["http-ingest"]),
     })
     .default({
       accept: ["*"],
@@ -88,6 +90,7 @@ export const ConfigSchema = z.object({
       local_dir: "./data/objects",
       file_signing_secret_env: "MAILBRIDGE_FILE_SECRET",
       quarantine_failed_verdicts: true,
+      sources: ["http-ingest"],
     }),
   api_keys: z.array(ApiKey).default([]),
   targets: z.record(z.string(), Target).default({}),

@@ -4,7 +4,7 @@ import { loadConfig } from "./config.js";
 import { defaultLog, type Ctx } from "./context.js";
 import { openDb } from "./db.js";
 import { deliverDue } from "./inbound/dispatch.js";
-import { startPollers } from "./inbound/sqs.js";
+import { createSources, startSources, stopSources } from "./inbound/sources.js";
 import { LocalStore, S3Store, type ObjectStore } from "./inbound/store.js";
 import { LogSender } from "./send/log.js";
 import { SesSender } from "./send/ses.js";
@@ -30,13 +30,15 @@ const ctx: Ctx = {
 
 const abort = new AbortController();
 serve({ fetch: createApp(ctx).fetch, port: cfg.server.port }, (i) => ctx.log("mailbridge listening", { port: i.port, send: cfg.send.provider, store: cfg.inbound.store }));
-startPollers(ctx, abort.signal);
+const sources = createSources(ctx);
+startSources(sources, ctx.log);
 const timer = setInterval(() => void deliverDue(ctx).catch((e) => ctx.log("dispatch error", { error: String(e) })), 2000);
 
 for (const sig of ["SIGINT", "SIGTERM"] as const) {
   process.on(sig, () => {
     abort.abort();
     clearInterval(timer);
+    void stopSources(sources);
     process.exit(0);
   });
 }
