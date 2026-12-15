@@ -5,6 +5,7 @@ import { defaultLog, type Ctx } from "./context.js";
 import { openDb } from "./db.js";
 import { deliverDue } from "./inbound/dispatch.js";
 import { startPollers } from "./inbound/sqs.js";
+import { EventBus } from "./events/bus.js";
 import { LocalStore, S3Store, type ObjectStore } from "./inbound/store.js";
 import { LogSender } from "./send/log.js";
 import { SesSender } from "./send/ses.js";
@@ -23,6 +24,7 @@ const ctx: Ctx = {
   db: openDb(cfg.database),
   store,
   sender: cfg.send.provider === "ses" ? new SesSender(cfg.aws.region) : new LogSender(),
+  bus: new EventBus(),
   env: process.env,
   fetch,
   log: defaultLog,

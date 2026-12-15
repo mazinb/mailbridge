@@ -31,6 +31,17 @@ CREATE TABLE IF NOT EXISTS deliveries (
   last_http_status INTEGER, last_error TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
   UNIQUE (email_id, target)
 );
+CREATE TABLE IF NOT EXISTS events (
+  id TEXT PRIMARY KEY, type TEXT NOT NULL, ts TEXT NOT NULL, email_id TEXT,
+  source TEXT NOT NULL, subject TEXT, data_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_events_type_ts ON events(type, ts);
+CREATE INDEX IF NOT EXISTS idx_events_email ON events(email_id);
+CREATE TABLE IF NOT EXISTS workflow_runs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, workflow TEXT NOT NULL, event_id TEXT, event_type TEXT NOT NULL,
+  action TEXT, status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, error TEXT, ts TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_wfruns_workflow ON workflow_runs(workflow, ts);
 `;
 
 export function openDb(path: string): Db {
