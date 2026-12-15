@@ -3,7 +3,12 @@ import { bodyLimit } from "hono/body-limit";
 import type { Ctx } from "./context.js";
 import { adminRoutes } from "./api/admin.js";
 import { emailsRoutes } from "./api/emails.js";
+import { eventsRoutes } from "./api/events.js";
+import { messagesRoutes } from "./api/messages.js";
 import { receivingRoutes } from "./api/receiving.js";
+import { ingestRoutes } from "./ingest/routes.js";
+import { uiRoutes } from "./ui/ui.js";
+import { workflowRoutes } from "./api/workflows.js";
 
 /** Route order matters: `/emails/receiving` must be registered before `/emails/:id`. */
 export function createApp(ctx: Ctx): Hono {
@@ -14,9 +19,14 @@ export function createApp(ctx: Ctx): Hono {
     return c.json({ ok: true, version: "0.1.0", send_provider: ctx.cfg.send.provider, deliveries: { pending, failed } });
   });
   app.use("/emails*", bodyLimit({ maxSize: 56 * 1024 * 1024, onError: (c) => c.json({ statusCode: 413, name: "payload_too_large", message: "Body too large" }, 413) }));
+  if (ctx.cfg.inbound.sources.includes("http-ingest")) app.route("/", ingestRoutes(ctx));
   app.route("/", receivingRoutes(ctx));
   app.route("/", emailsRoutes(ctx));
+  app.route("/", messagesRoutes(ctx));
   app.route("/", adminRoutes(ctx));
+  app.route("/", eventsRoutes(ctx));
+  app.route("/", workflowRoutes(ctx));
+  app.route("/", uiRoutes(ctx));
   app.onError((err, c) => {
     ctx.log("unhandled error", { error: err.message });
     return c.json({ statusCode: 500, name: "application_error", message: "Internal error" }, 500);

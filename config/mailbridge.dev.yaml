@@ -1,0 +1,29 @@
+# Dev-only config for docker-compose.dev.yml / `npm run dev:inject`. No real secrets: keys come from the environment.
+server:
+  port: 8787
+  base_url: http://127.0.0.1:8790
+
+database: ./data/mailbridge.db
+
+send:
+  provider: log # nothing is actually sent; MIME is logged
+  allowed_from_domains: [example.com, "dev.example.com"]
+
+inbound:
+  accept: ["*@example.com"]
+  store: local
+  local_dir: ./data/objects
+
+api_keys:
+  - { name: dev-admin, key_env: MAILBRIDGE_KEY_DEV, scopes: [admin] }
+
+# Optional local webhook target for manual testing (unset = no deliveries).
+targets:
+  sink: { url: "http://fakehook:8799/hook", secret_env: MAILBRIDGE_FILE_SECRET }
+routes:
+  - { name: all, match: { to: ["*@example.com"] }, targets: [sink] }
+
+# e2e: load workflows from the mounted config tree
+workflows:
+  dir: /config/workflows
+  command_allowlist: []

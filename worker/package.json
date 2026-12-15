@@ -1,0 +1,26 @@
+{
+  "name": "mailbridge-cf-worker",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Cloudflare Email Worker for mailbridge: receives inbound mail via Email Routing and forwards the raw MIME, HMAC-signed, to the mailbridge ingest endpoint.",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "types": "wrangler types",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261214.1",
+    "@types/node": "^26.6.12",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2",
+    "wrangler": "^4.173.1"
+  },
+  "allowScripts": {
+    "esbuild@0.28.2": true,
+    "workerd@1.20261208.1": true
+  }
+}

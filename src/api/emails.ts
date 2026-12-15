@@ -4,6 +4,7 @@ import type { Ctx } from "../context.js";
 import { apiError, requireScope, type AuthVars } from "../auth.js";
 import { nowIso } from "../db.js";
 import { anyMatch, extractAddress } from "../match.js";
+import { emitEvent } from "../events/store.js";
 import { buildMime, toList, type EmailBody } from "../send/mime.js";
 
 interface SendRow { id: string; from_addr: string; to_json: string; subject: string | null; created_at: string; last_event: string }
@@ -44,6 +45,7 @@ async function sendOne(ctx: Ctx, keyName: string, b: EmailBody, idemKey?: string
   const { messageId } = await ctx.sender.send({ raw, from: fromAddr, recipients: live, configurationSet: ctx.cfg.aws.ses_configuration_set });
   ctx.db.prepare("INSERT INTO sends (id, ses_message_id, api_key, from_addr, to_json, subject, created_at, last_event, last_event_at) VALUES (?,?,?,?,?,?,?,?,?)").run(id, messageId, keyName, fromAddr, JSON.stringify(all), b.subject, now, "sent", now);
   if (idemKey) ctx.db.prepare("INSERT OR IGNORE INTO idempotency (key, api_key, send_id, created_at) VALUES (?,?,?,?)").run(idemKey, keyName, id, now);
+  await emitEvent(ctx, "email.sent", { emailId: id, source: "api", subject: b.subject, data: { from: fromAddr, to: all, api_key: keyName } });
   return { id };
 }
 

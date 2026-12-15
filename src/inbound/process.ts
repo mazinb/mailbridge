@@ -1,8 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
 import { simpleParser, type ParsedMail } from "mailparser";
 import type { Ctx } from "../context.js";
-import { nowIso } from "../db.js";
+import { nowIso, threadKeyFor } from "../db.js";
 import { acceptedRecipients, resolveTargets } from "../match.js";
+import { emitEvent } from "../events/store.js";
 
 
 function addrList(a: ParsedMail["to"]): string[] {
@@ -75,6 +76,7 @@ export async function processRawObject(ctx: Ctx, key: string): Promise<ProcessRe
     parsed.subject ?? "", text.value, html.value, text.truncated || html.truncated ? 1 : 0, raw.length, JSON.stringify(verdicts), status, now,
     (parsed.date ?? new Date()).toISOString(),
   );
+  ctx.db.prepare("UPDATE inbound SET thread_key=? WHERE id=?").run(threadKeyFor(parsed.subject), emailId);
 
   for (const [i, a] of parsed.attachments.entries()) {
     const id = "att_" + randomUUID().replace(/-/g, "");
@@ -89,5 +91,14 @@ export async function processRawObject(ctx: Ctx, key: string): Promise<ProcessRe
     ctx.db.prepare("INSERT OR IGNORE INTO deliveries (email_id, target, next_attempt_at, created_at, updated_at) VALUES (?,?,?,?,?)").run(emailId, t, Date.now(), now, now);
   }
   ctx.log("inbound processed", { emailId, status, targets, attachments: parsed.attachments.length, to: recipients.length });
+
+  const attMeta = parsed.attachments.map((a) => ({ filename: a.filename ?? null, content_type: a.contentType, size: a.size }));
+  if (status === "routed") {
+    await emitEvent(ctx, "email.received", { emailId, source: "inbound", subject: parsed.subject ?? null, data: { from, to, cc, size: raw.length, attachments: attMeta } });
+  } else if (status === "ignored") {
+    await emitEvent(ctx, "email.ignored", { emailId, source: "inbound", subject: parsed.subject ?? null, data: { from, to, recipients } });
+  } else if (status === "quarantined") {
+    await emitEvent(ctx, "email.quarantined", { emailId, source: "inbound", subject: parsed.subject ?? null, data: { from, to, verdicts } });
+  }
   return { emailId, status, deliveries: targets };
 }
