@@ -1,0 +1,17 @@
+# Ingest PDF attachments into Zoro's mailbox API.
+# Copy to ../workflows/ to enable. Bearer token comes from the env named below.
+name: pdf-to-zoro-ingest
+enabled: true
+on: [email.received]
+when:
+  has_attachment: true
+  attachment_mime: [application/pdf]
+actions:
+  - type: webhook
+    # No `template` -> the normalized ingest payload shape
+    # { emailId, from, to, cc, received_for, subject, attachments }.
+    url: https://zoro.example.com/api/mobile/mailbox/ingest
+    secret_env: ZORO_INGEST_SECRET
+    retries: 3
+    backoff_ms: 2000
+    timeout_ms: 15000
