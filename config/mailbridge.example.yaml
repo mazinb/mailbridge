@@ -25,6 +25,27 @@ inbound:
   text_max_bytes: 262144
   attachment_url_ttl_seconds: 86400
   quarantine_failed_verdicts: true
+  # Inbound sources to start: http-ingest = POST /ingest/raw (see ingest: below; default),
+  # sqs = the SES S3->SQS pollers wired to aws.inbound_queue_url / events_queue_url,
+  # r2-pull = poll an S3-compatible bucket (Cloudflare R2) on an interval.
+  sources: [http-ingest, sqs]
+  r2_pull:                                    # only used when "r2-pull" is listed in sources
+    endpoint: https://YOURACCOUNT.r2.cloudflarestorage.com
+    bucket: mailbridge-ingest
+    prefix: raw/
+    access_key_id_env: R2_ACCESS_KEY_ID
+    secret_access_key_env: R2_SECRET_ACCESS_KEY
+    interval_seconds: 30
+    delete_after_process: true                # drain: delete each object once processed
+
+# Signed raw-MIME ingestion: POST /ingest/raw with X-Mailbridge-Timestamp (unix seconds) and
+# X-Mailbridge-Signature = hex HMAC-SHA256 of "${timestamp}:${sha256hex(body)}" — that exact
+# canonical string (timestamp COLON sha256hex, no spaces) must be used by the pushing worker.
+ingest:
+  secret_env: INGEST_SECRET
+  timestamp_skew_seconds: 300              # reject when |now - X-Mailbridge-Timestamp| exceeds this
+  max_body_bytes: 26214400                 # 25 MiB
+  rate_limit_per_minute: 120               # per client IP
 
 api_keys:
   - { name: zoro-app, key_env: MAILBRIDGE_KEY_ZORO,  scopes: [send, receive-read] }

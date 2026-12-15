@@ -79,6 +79,31 @@ export const ConfigSchema = z.object({
       file_signing_secret_env: z.string().default("MAILBRIDGE_FILE_SECRET"),
       /** Quarantine mail with SES spam/virus verdict FAIL (stored, not delivered). */
       quarantine_failed_verdicts: z.boolean().default(true),
+      /** Enabled inbound sources: `http-ingest` | `r2-pull` | `sqs`. */
+      sources: z.array(z.string()).default(["http-ingest"]),
+      /** Cloudflare R2 pull source; used only when "r2-pull" is listed in `sources`. */
+      r2_pull: z
+        .object({
+          /** R2 S3-API endpoint, e.g. https://<account_id>.r2.cloudflarestorage.com */
+          endpoint: z.string().default(""),
+          bucket: z.string().default(""),
+          /** Only objects under this key prefix are pulled. */
+          prefix: z.string().default("raw/"),
+          access_key_id_env: z.string().default("R2_ACCESS_KEY_ID"),
+          secret_access_key_env: z.string().default("R2_SECRET_ACCESS_KEY"),
+          interval_seconds: z.number().int().positive().default(30),
+          /** Delete the R2 object after it has been processed (drain semantics). */
+          delete_after_process: z.boolean().default(true),
+        })
+        .default({
+          endpoint: "",
+          bucket: "",
+          prefix: "raw/",
+          access_key_id_env: "R2_ACCESS_KEY_ID",
+          secret_access_key_env: "R2_SECRET_ACCESS_KEY",
+          interval_seconds: 30,
+          delete_after_process: true,
+        }),
     })
     .default({
       accept: ["*"],
@@ -88,8 +113,31 @@ export const ConfigSchema = z.object({
       local_dir: "./data/objects",
       file_signing_secret_env: "MAILBRIDGE_FILE_SECRET",
       quarantine_failed_verdicts: true,
+      sources: ["http-ingest"],
+      r2_pull: {
+        endpoint: "",
+        bucket: "",
+        prefix: "raw/",
+        access_key_id_env: "R2_ACCESS_KEY_ID",
+        secret_access_key_env: "R2_SECRET_ACCESS_KEY",
+        interval_seconds: 30,
+        delete_after_process: true,
+      },
     }),
   api_keys: z.array(ApiKey).default([]),
+  /** Signed raw-MIME ingestion (`POST /ingest/raw`); the secret is shared with the signing worker. */
+  ingest: z
+    .object({
+      /** Env var holding the shared HMAC-SHA256 ingest secret. */
+      secret_env: z.string().default("INGEST_SECRET"),
+      /** Reject when |now - X-Mailbridge-Timestamp| exceeds this many seconds. */
+      timestamp_skew_seconds: z.number().int().positive().default(300),
+      /** Maximum accepted raw body size. */
+      max_body_bytes: z.number().int().positive().default(25 * 1024 * 1024),
+      /** Per-client-IP fixed-window cap (requests/minute). */
+      rate_limit_per_minute: z.number().int().positive().default(120),
+    })
+    .default({ secret_env: "INGEST_SECRET", timestamp_skew_seconds: 300, max_body_bytes: 26214400, rate_limit_per_minute: 120 }),
   targets: z.record(z.string(), Target).default({}),
   routes: z.array(Route).default([]),
 });
