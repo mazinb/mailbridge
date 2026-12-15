@@ -1,0 +1,11 @@
+# e2e check: PDF inbound -> webhook (fake receiver during docker e2e)
+name: e2e-pdf-hook
+enabled: true
+on: [email.received]
+when:
+  has_attachment: true
+  attachment_ext: [pdf]
+actions:
+  - type: webhook
+    url: http://fakehook:8799/wf
+    secret_env: MAILBRIDGE_FILE_SECRET

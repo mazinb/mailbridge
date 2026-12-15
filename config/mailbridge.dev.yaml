@@ -18,7 +18,12 @@ api_keys:
   - { name: dev-admin, key_env: MAILBRIDGE_KEY_DEV, scopes: [admin] }
 
 # Optional local webhook target for manual testing (unset = no deliveries).
-# targets:
-#   sink: { url: "http://host.docker.internal:9999/hook", secret_env: DEV_HOOK_SECRET }
-# routes:
-#   - { name: all, match: { to: ["*@example.com"] }, targets: [sink] }
+targets:
+  sink: { url: "http://fakehook:8799/hook", secret_env: MAILBRIDGE_FILE_SECRET }
+routes:
+  - { name: all, match: { to: ["*@example.com"] }, targets: [sink] }
+
+# e2e: load workflows from the mounted config tree
+workflows:
+  dir: /config/workflows
+  command_allowlist: []
