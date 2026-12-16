@@ -2,12 +2,19 @@ import type { EventBus } from "./events/bus.js";
 import type { WorkflowEngine } from "./workflows/engine.js";
 import type { Config } from "./config.js";
 import type { Db } from "./db.js";
+import type { Db as AsyncDb } from "./store/db/types.js";
 import type { ObjectStore } from "./inbound/store.js";
 import type { Sender } from "./send/types.js";
 
 export interface Ctx {
   cfg: Config;
   db: Db;
+  /**
+   * Async data-layer handle (recon P1): postgres when DATABASE_URL is set, else a
+   * sqlite adapter over `db`. Nothing reads it before the P3+ repository tickets;
+   * optional so test contexts and the cutover stay independent.
+   */
+  dbx?: AsyncDb;
   store: ObjectStore;
   sender: Sender;
   bus: EventBus;

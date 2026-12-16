@@ -5,6 +5,8 @@ import { LocalStore } from "../inbound/store.js";
 import { injectRawMessage } from "./inject.js";
 import { loadConfig } from "../config.js";
 import { LogSender } from "../send/log.js";
+import { PostgresDb } from "../store/db/postgres.js";
+import { SqliteDb } from "../store/db/sqlite.js";
 import type { Ctx } from "../context.js";
 
 /**
@@ -30,9 +32,12 @@ async function main(argv: string[]): Promise<number> {
   }
   const cfg = loadConfig(configPath);
   const secret = process.env[cfg.inbound.file_signing_secret_env] ?? "dev-only-secret";
+  const db = openDb(cfg.database);
   const ctx: Ctx = {
     cfg,
-    db: openDb(cfg.database),
+    db,
+    // Async data-layer (P1): postgres when DATABASE_URL is set, else sqlite over `db`.
+    dbx: process.env.DATABASE_URL ? new PostgresDb(process.env.DATABASE_URL) : new SqliteDb(db),
     // Dev tool: always local store + log sender, whatever the config's provider says.
     store: new LocalStore(cfg.inbound.local_dir, cfg.server.base_url, secret),
     sender: new LogSender(),

@@ -11,6 +11,8 @@ import { WorkflowEngine } from "./workflows/engine.js";
 import { LocalStore, S3Store, type ObjectStore } from "./inbound/store.js";
 import { LogSender } from "./send/log.js";
 import { SesSender } from "./send/ses.js";
+import { PostgresDb } from "./store/db/postgres.js";
+import { SqliteDb } from "./store/db/sqlite.js";
 
 const cfg = loadConfig();
 let store: ObjectStore;
@@ -21,9 +23,13 @@ if (cfg.inbound.store === "local") {
   store = new S3Store(cfg.aws.region, cfg.aws.s3_bucket);
 }
 
+const db = openDb(cfg.database);
+
 const ctx: Ctx = {
   cfg,
-  db: openDb(cfg.database),
+  db,
+  // Async data-layer (P1): postgres when DATABASE_URL is set, else sqlite over `db`.
+  dbx: process.env.DATABASE_URL ? new PostgresDb(process.env.DATABASE_URL) : new SqliteDb(db),
   store,
   sender: cfg.send.provider === "ses" ? new SesSender(cfg.aws.region) : new LogSender(),
   bus: new EventBus(),
