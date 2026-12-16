@@ -13,7 +13,7 @@ import { LocalStore } from "../src/inbound/store.js";
 import { buildMime } from "../src/send/mime.js";
 import { LogSender } from "../src/send/log.js";
 import { SESSION_COOKIE } from "../src/recon/principal.js";
-import { PG_URL, copyAccounts, pgStore, type PgStore } from "./pgstore.js";
+import { PG_URL, pgStore, resetMailboxes, type PgStore } from "./pgstore.js";
 import type { Db } from "../src/store/db/types.js";
 
 const DEV_KEY = "dev-secret-value";
@@ -248,10 +248,10 @@ describe("recon t08: scoped threads", () => {
   });
 });
 
-// Same scenarios against the postgres adapter (recon P4): attachments metadata +
-// bytes, raw, and thread grouping must behave identically on ctx.dbx = postgres.
-// Runs only with TEST_DATABASE_URL set (mailbridge_test); principals/claims stay
-// on the leg's sync sqlite auth store (copyAccounts mirrors users+mailboxes).
+// Same scenarios against the postgres adapter (recon P4; claims pg-native since
+// P8): attachments metadata + bytes, raw, and thread grouping must behave
+// identically on ctx.dbx = postgres. Runs only with TEST_DATABASE_URL set
+// (mailbridge_test); principals and mailbox claims land directly in pg.
 describe("recon t08 on postgres (TEST_DATABASE_URL)", () => {
   let pg: PgStore | null = null;
   beforeAll(async () => {
@@ -265,11 +265,11 @@ describe("recon t08 on postgres (TEST_DATABASE_URL)", () => {
     const db = pg!.db;
     const ctx = makeCtx({ MAILBRIDGE_KEY_DEV: DEV_KEY }, db);
     const app = createApp(ctx);
+    await resetMailboxes(db);
     const admin = await login(app, "mazin.biviji1@gmail.com");
     const user = await login(app, "mazinbot26@gmail.com");
     await claim(app, admin, "pgattbox");
     await claim(app, user, "pgattuserbox");
-    await copyAccounts(db, ctx.db);
     const emailId = await inject(ctx, "pgattbox@getzoro.com", "pg t08 att", true);
     const otherId = await inject(ctx, "pgattuserbox@getzoro.com", "pg t08 other", true);
 
@@ -318,11 +318,11 @@ describe("recon t08 on postgres (TEST_DATABASE_URL)", () => {
     const db = pg!.db;
     const ctx = makeCtx({ MAILBRIDGE_KEY_DEV: DEV_KEY }, db);
     const app = createApp(ctx);
+    await resetMailboxes(db);
     const admin = await login(app, "mazin.biviji1@gmail.com");
     const user = await login(app, "mazinbot26@gmail.com");
     await claim(app, admin, "pgthra");
     await claim(app, user, "pgthrb");
-    await copyAccounts(db, ctx.db);
     const m1 = await inject(ctx, "pgthra@getzoro.com", "pg t08 topic");
     const m2 = await inject(ctx, "pgthra@getzoro.com", "Re: pg t08 topic");
     const m3 = await inject(ctx, "pgthra@getzoro.com", "FWD: pg t08 topic"); // same normalized key

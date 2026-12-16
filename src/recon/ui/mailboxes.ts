@@ -3,8 +3,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { Hono } from "hono";
 import { getCookie } from "hono/cookie";
 import type { Ctx } from "../../context.js";
-import { nowIso } from "../../db.js";
-import { claimMailbox, reservedFor } from "../mailboxes.js";
+import { claimMailbox, mailboxRow, releaseMailbox, reservedFor } from "../mailboxes.js";
 import { SESSION_COOKIE, principalFromCookie, type Principal } from "../principal.js";
 import { emptyState, fmtWhen, icon } from "./layout.js";
 import { esc, page } from "./ui.js";
@@ -170,7 +169,7 @@ export function mailboxesUiRoutes(ctx: Ctx): Hono {
     const body = await c.req.parseBody();
     if (!csrfOk(ctx, g.raw, body["csrf"])) return c.text("Forbidden: missing or invalid CSRF token", 403);
 
-    const result = claimMailbox(
+    const result = await claimMailbox(
       ctx,
       { domain, reserved: reservedFor(ctx), maxPerUser: ctx.cfg.recon.max_mailboxes_per_user },
       g.principal,
@@ -190,13 +189,11 @@ export function mailboxesUiRoutes(ctx: Ctx): Hono {
     if (!csrfOk(ctx, g.raw, body["csrf"])) return c.text("Forbidden: missing or invalid CSRF token", 403);
 
     const id = c.req.param("id");
-    const row = ctx.db.prepare("SELECT * FROM mailboxes WHERE id = ?").get(id) as
-      | { id: string; user_id: string; address: string; released_at: string | null }
-      | undefined;
+    const row = await mailboxRow(ctx, id);
     if (!row || (!g.principal.isAdmin && row.user_id !== g.principal.userId)) return c.text("Mailbox not found", 404);
 
     const already = row.released_at ? true : false;
-    if (!already) ctx.db.prepare("UPDATE mailboxes SET released_at = ? WHERE id = ?").run(nowIso(), id);
+    if (!already) await releaseMailbox(ctx, id);
     return c.html(
       render(g, {
         kind: "ok",

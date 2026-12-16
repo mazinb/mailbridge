@@ -3,6 +3,8 @@ import { Hono } from "hono";
 import type { Ctx } from "../context.js";
 import { apiError } from "../auth.js";
 import { nowIso } from "../db.js";
+import { dbx } from "../store/repos/dbx.js";
+import * as repo from "../store/repos/mailboxes.js";
 import { requirePrincipal, type PrincipalVars } from "./principal.js";
 
 /** Built-in reserved local parts (RECON.md §2); config `recon.reserved_local_parts` is added on top. */
@@ -21,18 +23,8 @@ const RELEASE_HOLD_MS = 30 * 24 * 60 * 60 * 1000;
 
 const LOCAL_PART_RE = /^[a-z0-9][a-z0-9._-]*$/;
 
-export type MailboxRow = {
-  id: string;
-  user_id: string;
-  local_part: string;
-  domain: string;
-  address: string;
-  display_name: string | null;
-  created_at: string;
-  released_at: string | null;
-};
-
-export type MailboxView = MailboxRow & { message_count: number };
+export type MailboxRow = repo.MailboxRow;
+export type MailboxView = repo.MailboxView;
 
 export type ClaimOutcome =
   | { ok: true; view: MailboxView }
@@ -42,57 +34,60 @@ export type ClaimOutcome =
  * Shared claim core (JSON API + claim-screen UI): validates the local part,
  * enforces the reserved list and per-user limit, then inserts — or revives /
  * hands over — the mailbox row. Success is always a fresh `MailboxView`.
+ * All storage goes through the shared data layer (repos/mailboxes over dbx).
  */
-export function claimMailbox(
+export async function claimMailbox(
   ctx: Ctx,
   opts: { domain: string; reserved: Set<string>; maxPerUser: number },
   actor: { userId?: string; isAdmin: boolean },
   rawLocalPart: unknown,
   rawDisplayName: unknown,
-): ClaimOutcome {
+): Promise<ClaimOutcome> {
   if (!actor.userId) return { ok: false, status: 403, code: "system_principal", message: "Mailboxes belong to user principals; sign in as a user" };
   const lp = normalizeLocalPart(rawLocalPart);
   if (!isValidLocalPart(lp)) return { ok: false, status: 422, code: "invalid_local_part", message: "local_part must be 3-32 chars of a-z 0-9 . _ - starting with a-z0-9" };
   if (opts.reserved.has(lp)) return { ok: false, status: 422, code: "reserved_local_part", message: `"${lp}" is a reserved local part` };
   if (!actor.isAdmin) {
-    const n = (ctx.db.prepare("SELECT COUNT(*) AS n FROM mailboxes WHERE user_id = ? AND released_at IS NULL").get(actor.userId) as { n: number }).n;
+    const n = await repo.countActiveForUser(dbx(ctx), actor.userId);
     if (n >= opts.maxPerUser) return { ok: false, status: 403, code: "mailbox_limit", message: `At most ${opts.maxPerUser} active mailboxes per user` };
   }
 
   const address = `${lp}@${opts.domain}`;
   const displayName = typeof rawDisplayName === "string" && rawDisplayName.trim() ? rawDisplayName.trim().slice(0, 100) : null;
   const now = nowIso();
+  const db = dbx(ctx);
 
-    const existing = ctx.db.prepare("SELECT id, user_id, released_at FROM mailboxes WHERE address = ?").get(address) as
-      | { id: string; user_id: string; released_at: string | null }
-      | undefined;
-    if (existing && !existing.released_at) return { ok: false, status: 409, code: "address_taken", message: `${address} is already claimed` };
-    if (existing && existing.user_id !== actor.userId) {
-      const held = new Date(existing.released_at!).getTime() + RELEASE_HOLD_MS > Date.now();
-      if (held) return { ok: false, status: 409, code: "address_taken", message: `${address} was released less than 30 days ago` };
-      // Hold expired: hand the released row over to the new owner.
-      ctx.db
-        .prepare("UPDATE mailboxes SET user_id = ?, display_name = ?, created_at = ?, released_at = NULL WHERE id = ?")
-        .run(actor.userId, displayName, now, existing.id);
-      return { ok: true, view: mailboxView(ctx, existing.id) };
-    }
-    if (existing) {
-      // Same owner re-claims a released address: revive the row, never duplicate it.
-      ctx.db.prepare("UPDATE mailboxes SET display_name = ?, released_at = NULL WHERE id = ?").run(displayName, existing.id);
-      return { ok: true, view: mailboxView(ctx, existing.id) };
-    }
+  const existing = await repo.findByAddress(db, address);
+  if (existing && !existing.released_at) return { ok: false, status: 409, code: "address_taken", message: `${address} is already claimed` };
+  if (existing && existing.user_id !== actor.userId) {
+    const held = new Date(existing.released_at!).getTime() + RELEASE_HOLD_MS > Date.now();
+    if (held) return { ok: false, status: 409, code: "address_taken", message: `${address} was released less than 30 days ago` };
+    // Hold expired: hand the released row over to the new owner.
+    await repo.handOver(db, existing.id, actor.userId, displayName, now);
+    return { ok: true, view: (await mailboxView(ctx, existing.id))! };
+  }
+  if (existing) {
+    // Same owner re-claims a released address: revive the row, never duplicate it.
+    await repo.revive(db, existing.id, displayName);
+    return { ok: true, view: (await mailboxView(ctx, existing.id))! };
+  }
 
-    const id = `mbx_${randomBytes(8).toString("hex")}`;
-    ctx.db
-      .prepare("INSERT INTO mailboxes (id, user_id, local_part, domain, address, display_name, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
-      .run(id, actor.userId, lp, opts.domain, address, displayName, now);
-    return { ok: true, view: mailboxView(ctx, id) };
+  const id = `mbx_${randomBytes(8).toString("hex")}`;
+  await repo.insertMailbox(db, { id, user_id: actor.userId, local_part: lp, domain: opts.domain, address, display_name: displayName, created_at: now });
+  return { ok: true, view: (await mailboxView(ctx, id))! };
 }
 
-const MESSAGE_COUNT_SQL = `(SELECT COUNT(*) FROM message_mailboxes mm WHERE mm.mailbox_id = m.id)`;
+export const mailboxView = (ctx: Ctx, id: string): Promise<MailboxView | undefined> => repo.view(dbx(ctx), id);
 
-export const mailboxView = (ctx: Ctx, id: string): MailboxView =>
-  ctx.db.prepare(`SELECT m.*, ${MESSAGE_COUNT_SQL} AS message_count FROM mailboxes m WHERE m.id = ?`).get(id) as MailboxView;
+/**
+ * Shared release core (JSON API + claim-screen UI): stamps released_at on an
+ * active row. Returns true when this call released it (already-released rows
+ * are a no-op, mirroring the idempotent DELETE).
+ */
+export const releaseMailbox = (ctx: Ctx, id: string): Promise<boolean> => repo.release(dbx(ctx), id, nowIso());
+
+/** The raw mailbox row, owner checks applied by the callers. */
+export const mailboxRow = (ctx: Ctx, id: string): Promise<MailboxRow | undefined> => repo.findById(dbx(ctx), id);
 
 /** Normalize user input to the stored form: trimmed + lower-cased (RECON.md §2). */
 export function normalizeLocalPart(raw: unknown): string {
@@ -115,16 +110,14 @@ export function mailboxesRoutes(ctx: Ctx): Hono<PrincipalVars> {
   const reserved = reservedFor(ctx);
   const maxPerUser = ctx.cfg.recon.max_mailboxes_per_user;
 
-  const byAddress = ctx.db.prepare("SELECT id, user_id, released_at FROM mailboxes WHERE address = ?");
-
   // Registered before `/v1/mailboxes/:id` so `availability` is not eaten as an id.
-  app.get("/v1/mailboxes/availability", requirePrincipal(ctx), (c) => {
+  app.get("/v1/mailboxes/availability", requirePrincipal(ctx), async (c) => {
     const p = c.get("principal");
     const lp = normalizeLocalPart(c.req.query("local_part"));
     const address = `${lp}@${domain}`;
     if (!isValidLocalPart(lp)) return c.json({ address, available: false, reason: "invalid_local_part" });
     if (reserved.has(lp)) return c.json({ address, available: false, reason: "reserved_local_part" });
-    const row = byAddress.get(address) as { user_id: string; released_at: string | null } | undefined;
+    const row = await repo.findByAddress(dbx(ctx), address);
     if (row && !row.released_at) return c.json({ address, available: false, reason: "address_taken" });
     if (row && row.user_id !== p.userId) {
       const held = new Date(row.released_at!).getTime() + RELEASE_HOLD_MS > Date.now();
@@ -141,46 +134,35 @@ export function mailboxesRoutes(ctx: Ctx): Hono<PrincipalVars> {
     } catch {
       body = {};
     }
-    const result = claimMailbox(ctx, { domain, reserved, maxPerUser }, p, (body as { local_part?: unknown })?.local_part, (body as { display_name?: unknown })?.display_name);
+    const result = await claimMailbox(ctx, { domain, reserved, maxPerUser }, p, (body as { local_part?: unknown })?.local_part, (body as { display_name?: unknown })?.display_name);
     if (!result.ok) return apiError(result.status, result.code, result.message);
     return c.json(result.view, 201);
   });
 
-  const loadOwned = (id: string, p: { userId?: string; isAdmin: boolean }): MailboxRow | undefined => {
-    const row = ctx.db.prepare("SELECT * FROM mailboxes WHERE id = ?").get(id) as MailboxRow | undefined;
+  const loadOwned = async (id: string, p: { userId?: string; isAdmin: boolean }): Promise<MailboxRow | undefined> => {
+    const row = await mailboxRow(ctx, id);
     if (!row) return undefined;
     if (!p.isAdmin && row.user_id !== p.userId) return undefined; // not-found, not forbidden: no existence leak
     return row;
   };
 
-  app.get("/v1/mailboxes", requirePrincipal(ctx), (c) => {
+  app.get("/v1/mailboxes", requirePrincipal(ctx), async (c) => {
     const p = c.get("principal");
     // `?all=1` for admins; a system principal (no user id) only ever sees all.
     const ownerFilter: string | null = p.isAdmin && c.req.query("all") === "1" || !p.userId ? null : p.userId;
-    const rows = (
-      ownerFilter === null
-        ? ctx.db
-            .prepare(`SELECT m.*, ${MESSAGE_COUNT_SQL} AS message_count FROM mailboxes m WHERE m.released_at IS NULL ORDER BY m.created_at DESC, m.id DESC`)
-            .all()
-        : ctx.db
-            .prepare(
-              `SELECT m.*, ${MESSAGE_COUNT_SQL} AS message_count FROM mailboxes m
-               WHERE m.user_id = ? AND m.released_at IS NULL ORDER BY m.created_at DESC, m.id DESC`,
-            )
-            .all(ownerFilter)
-    ) as MailboxView[];
+    const rows = await repo.listView(dbx(ctx), ownerFilter);
     return c.json({ data: rows, has_more: false });
   });
 
-  app.get("/v1/mailboxes/:id", requirePrincipal(ctx), (c) => {
-    const row = loadOwned(c.req.param("id"), c.get("principal"));
+  app.get("/v1/mailboxes/:id", requirePrincipal(ctx), async (c) => {
+    const row = await loadOwned(c.req.param("id"), c.get("principal"));
     if (!row) return apiError(404, "not_found", "Mailbox not found");
-    return c.json(mailboxView(ctx, row.id));
+    return c.json(await mailboxView(ctx, row.id));
   });
 
   app.patch("/v1/mailboxes/:id", requirePrincipal(ctx), async (c) => {
     const p = c.get("principal");
-    const row = loadOwned(c.req.param("id"), p);
+    const row = await loadOwned(c.req.param("id"), p);
     if (!row) return apiError(404, "not_found", "Mailbox not found");
     let body: unknown;
     try {
@@ -191,16 +173,15 @@ export function mailboxesRoutes(ctx: Ctx): Hono<PrincipalVars> {
     const raw = (body as { display_name?: unknown })?.display_name;
     if (raw !== undefined && typeof raw !== "string") return apiError(422, "invalid_display_name", "display_name must be a string");
     const displayName = typeof raw === "string" ? raw.trim().slice(0, 100) || null : null;
-    ctx.db.prepare("UPDATE mailboxes SET display_name = ? WHERE id = ?").run(displayName, row.id);
-    return c.json(mailboxView(ctx, row.id));
+    await repo.setDisplayName(dbx(ctx), row.id, displayName);
+    return c.json(await mailboxView(ctx, row.id));
   });
 
-  app.delete("/v1/mailboxes/:id", requirePrincipal(ctx), (c) => {
+  app.delete("/v1/mailboxes/:id", requirePrincipal(ctx), async (c) => {
     const p = c.get("principal");
-    const row = loadOwned(c.req.param("id"), p);
+    const row = await loadOwned(c.req.param("id"), p);
     if (!row) return apiError(404, "not_found", "Mailbox not found");
-    if (row.released_at) return c.json({ ok: true }); // already released; idempotent
-    ctx.db.prepare("UPDATE mailboxes SET released_at = ? WHERE id = ?").run(nowIso(), row.id);
+    if (!row.released_at) await releaseMailbox(ctx, row.id); // already released -> idempotent no-op
     return c.json({ ok: true });
   });
 

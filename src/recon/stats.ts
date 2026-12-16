@@ -38,13 +38,13 @@ export function statsRoutes(ctx: Ctx): Hono<PrincipalVars> {
 
   const actionableTotal = (c: StatusCounts): number => c.processed + c.error + c.unprocessed + c.pending;
 
-  app.get("/v1/stats", auth, (c) => {
+  app.get("/v1/stats", auth, async (c) => {
     const p: Principal = c.get("principal");
     const isAdmin = p.kind === "system" || p.isAdmin;
 
     const mailboxId = c.req.query("mailbox_id") || undefined;
     const since = c.req.query("since") || undefined;
-    if (mailboxId && !mailboxVisible(ctx, p, mailboxId)) {
+    if (mailboxId && !(await mailboxVisible(ctx, p, mailboxId))) {
       return apiError(404, "not_found", "Mailbox not found");
     }
 

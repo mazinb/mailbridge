@@ -204,10 +204,16 @@ function attachmentsHtml(m: MessageRow, atts: AttRow[]): string {
     .join("\n")}</div>`;
 }
 
-function messageMain(ctx: Ctx, p: Principal, m: MessageRow): string {
+async function messageMain(ctx: Ctx, p: Principal, m: MessageRow): Promise<string> {
   const atts = attachmentsForMessage(ctx, m.id) as AttRow[];
   const runs = ruleRunsFor(ctx, m.id);
-  const backId = mailboxIdsFor(ctx, m.id).find((id) => mailboxVisible(ctx, p, id));
+  let backId: string | undefined;
+  for (const id of await mailboxIdsFor(ctx, m.id)) {
+    if (await mailboxVisible(ctx, p, id)) {
+      backId = id;
+      break;
+    }
+  }
   const back = backId ? mailboxLabel(ctx, backId) : undefined;
   const to = JSON.parse(m.to_json) as string[];
   const cc = JSON.parse(m.cc_json) as string[];
@@ -254,8 +260,8 @@ export function messagesUiRoutes(ctx: Ctx): Hono {
     return p ? { principal: p, raw: cookie } : undefined;
   };
 
-  const visibleMessage = (p: Principal, id: string): MessageRow | undefined => {
-    if (!messageVisible(ctx, p, id)) return undefined;
+  const visibleMessage = async (p: Principal, id: string): Promise<MessageRow | undefined> => {
+    if (!(await messageVisible(ctx, p, id))) return undefined;
     const m = getMessage(ctx, id);
     return m && !m.deleted_at ? m : undefined;
   };
@@ -268,7 +274,7 @@ export function messagesUiRoutes(ctx: Ctx): Hono {
     const row = ctx.db.prepare("SELECT id, address, display_name FROM mailboxes WHERE id = ?").get(id) as
       | { id: string; address: string; display_name: string | null }
       | undefined;
-    if (!row || !mailboxVisible(ctx, g.principal, id)) return c.text("Mailbox not found", 404);
+    if (!row || !(await mailboxVisible(ctx, g.principal, id))) return c.text("Mailbox not found", 404);
 
     const q = c.req.query("q")?.trim() || undefined;
     const statusParam = c.req.query("status");
@@ -282,16 +288,16 @@ export function messagesUiRoutes(ctx: Ctx): Hono {
   app.get("/messages/:id", async (c) => {
     const g = await gate(getCookie(c, SESSION_COOKIE));
     if (!g) return c.redirect("/login", 302);
-    const m = visibleMessage(g.principal, c.req.param("id"));
+    const m = await visibleMessage(g.principal, c.req.param("id"));
     if (!m) return c.text("Message not found", 404);
-    return c.html(page(m.subject || "Message", "", messageMain(ctx, g.principal, m), { principal: g.principal }));
+    return c.html(page(m.subject || "Message", "", await messageMain(ctx, g.principal, m), { principal: g.principal }));
   });
 
   // GET /messages/:id/raw — original source as escaped text (download via the scoped API).
   app.get("/messages/:id/raw", async (c) => {
     const g = await gate(getCookie(c, SESSION_COOKIE));
     if (!g) return c.redirect("/login", 302);
-    const m = visibleMessage(g.principal, c.req.param("id"));
+    const m = await visibleMessage(g.principal, c.req.param("id"));
     if (!m) return c.text("Message not found", 404);
     const key = (ctx.db.prepare("SELECT s3_key FROM inbound WHERE id = ?").get(m.id) as { s3_key: string }).s3_key;
     let raw: string;
@@ -315,7 +321,7 @@ ${raw ? `<pre class="rawtext">${esc(truncated ? raw.slice(0, LIMIT) : raw)}</pre
   app.get("/messages/:id/thread", async (c) => {
     const g = await gate(getCookie(c, SESSION_COOKIE));
     if (!g) return c.redirect("/login", 302);
-    const m = visibleMessage(g.principal, c.req.param("id"));
+    const m = await visibleMessage(g.principal, c.req.param("id"));
     if (!m) return c.text("Message not found", 404);
     const scope = scopeSql(g.principal, "m");
     const ids = m.thread_key

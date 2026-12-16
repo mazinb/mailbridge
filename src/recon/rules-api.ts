@@ -55,7 +55,7 @@ export function rulesApiRoutes(ctx: Ctx): Hono<PrincipalVars> {
     if (!r) return apiError(404, "not_found", "rule not found");
     const b = await body(c);
     const emailId = String(b.message_id ?? "");
-    if (!emailId || !messageVisible(ctx, p, emailId)) return apiError(404, "not_found", "message not found");
+    if (!emailId || !(await messageVisible(ctx, p, emailId))) return apiError(404, "not_found", "message not found");
     const n = await runRulesForEmail(ctx, emailId);
     const runs = await ruleRunOutcomesForEmail(dbx(ctx), emailId, 20);
     return c.json({ ran: n, runs });
@@ -102,7 +102,7 @@ export function rulesApiRoutes(ctx: Ctx): Hono<PrincipalVars> {
     await ensureRulesSchema(ctx);
     const p = c.get("principal");
     const id = c.req.param("id");
-    if (!messageVisible(ctx, p, id)) return apiError(404, "not_found", "message not found");
+    if (!(await messageVisible(ctx, p, id))) return apiError(404, "not_found", "message not found");
     const rows = await derivedAttachmentsForEmail(dbx(ctx), id);
     return c.json({ data: rows });
   });
@@ -110,7 +110,7 @@ export function rulesApiRoutes(ctx: Ctx): Hono<PrincipalVars> {
     await ensureRulesSchema(ctx);
     const p = c.get("principal");
     const id = c.req.param("id");
-    if (!messageVisible(ctx, p, id)) return apiError(404, "not_found", "message not found");
+    if (!(await messageVisible(ctx, p, id))) return apiError(404, "not_found", "message not found");
     const row = await derivedAttachmentFile(dbx(ctx), c.req.param("did"), id);
     if (!row) return apiError(404, "not_found", "file not found");
     const bytes = await ctx.store.get(row.object_key);

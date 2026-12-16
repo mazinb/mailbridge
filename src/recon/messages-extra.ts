@@ -67,7 +67,7 @@ export function messageExtrasRoutes(ctx: Ctx): Hono<PrincipalVars> {
     const mailboxId = c.req.query("mailbox_id") ?? undefined;
     const scope = scopeSql(p, "m");
     // A user naming a foreign mailbox just sees their own empty intersection.
-    const none = !!(mailboxId && p.kind === "user" && !mailboxVisible(ctx, p, mailboxId));
+    const none = !!(mailboxId && p.kind === "user" && !(await mailboxVisible(ctx, p, mailboxId)));
     const total = await messages.threadCount(db, { scope, mailboxId, none });
     const groups = await messages.threadSummaries(db, { scope, mailboxId, none }, limit, (page - 1) * limit);
     const data = groups.map((g) => ({

@@ -1,4 +1,7 @@
 import type { Ctx } from "../context.js";
+import { dbx } from "../store/repos/dbx.js";
+import * as messagesRepo from "../store/repos/messages.js";
+import * as mailboxesRepo from "../store/repos/mailboxes.js";
 import type { Principal } from "./principal.js";
 
 /**
@@ -11,7 +14,12 @@ import type { Principal } from "./principal.js";
  *   mailboxes (message_mailboxes rows written at ingest; never back-filled).
  *
  * The fragment is ANDed into a query whose message table is aliased `alias`
- * (default `m`).
+ * (default `m`). It keeps the legacy `?` placeholders: repos/message re-numbers
+ * them into the $n sequence at composition time (numbered()); the sync UI
+ * fragments use them directly against the sqlite driver.
+ *
+ * The db-touching helpers below run on the shared data layer (dbx) — P8 port;
+ * the fragment builder itself stays pure so both consumers keep working.
  */
 export interface ScopeFragment {
   sql: string;
@@ -36,27 +44,19 @@ export function scopeSql(p: Principal, alias = "m", scopeParam?: string): ScopeF
   return { sql: userScopeSql(alias), params: [p.userId ?? ""] };
 }
 
-/** True when the message exists and is in the principal's scope. */ 
-export function messageVisible(ctx: Ctx, p: Principal, id: string, scopeParam?: string): boolean {
-  const frag = scopeSql(p, "m", scopeParam);
-  const params: (string | number)[] = [id, ...frag.params];
-  const row = ctx.db.prepare(`SELECT 1 FROM inbound m WHERE m.id = ? ${frag.sql ? `AND ${frag.sql}` : ""}`).get(...params);
-  return !!row;
+/** True when the message exists and is in the principal's scope. */
+export function messageVisible(ctx: Ctx, p: Principal, id: string, scopeParam?: string): Promise<boolean> {
+  return messagesRepo.messageVisible(dbx(ctx), id, scopeSql(p, "m", scopeParam));
 }
 
 /** True when the principal may address this mailbox at all (own, or admin). */
-export function mailboxVisible(ctx: Ctx, p: Principal, mailboxId: string): boolean {
-  if (p.kind === "system" || p.isAdmin) {
-    return !!ctx.db.prepare("SELECT 1 FROM mailboxes WHERE id = ?").get(mailboxId);
-  }
-  return !!ctx.db.prepare("SELECT 1 FROM mailboxes WHERE id = ? AND user_id = ?").get(mailboxId, p.userId ?? "");
+export async function mailboxVisible(ctx: Ctx, p: Principal, mailboxId: string): Promise<boolean> {
+  const db = dbx(ctx);
+  if (p.kind === "system" || p.isAdmin) return mailboxesRepo.mailboxExists(db, mailboxId);
+  return mailboxesRepo.mailboxOwnedBy(db, mailboxId, p.userId ?? "");
 }
 
 /** All mailbox ids a message is linked to (regardless of caller; the response field). */
-export function mailboxIdsFor(ctx: Ctx, emailId: string): string[] {
-  return (
-    ctx.db.prepare("SELECT mailbox_id FROM message_mailboxes WHERE email_id = ? ORDER BY mailbox_id").all(emailId) as {
-      mailbox_id: string;
-    }[]
-  ).map((r) => r.mailbox_id);
+export function mailboxIdsFor(ctx: Ctx, emailId: string): Promise<string[]> {
+  return messagesRepo.mailboxIdsFor(dbx(ctx), emailId);
 }

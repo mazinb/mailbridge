@@ -12,7 +12,7 @@ import { LocalStore } from "../src/inbound/store.js";
 import { buildMime } from "../src/send/mime.js";
 import { LogSender } from "../src/send/log.js";
 import { SESSION_COOKIE } from "../src/recon/principal.js";
-import { PG_URL, copyAccounts, pgStore, type PgStore } from "./pgstore.js";
+import { PG_URL, pgStore, resetMailboxes, type PgStore } from "./pgstore.js";
 import type { Db } from "../src/store/db/types.js";
 
 const DEV_KEY = "dev-secret-value";
@@ -282,11 +282,11 @@ describe("recon messages: ingest linking + scoped /v1 messages API", () => {
   });
 });
 
-// Same scenarios against the postgres adapter (recon P4): the message repos must
-// behave identically on ctx.dbx = postgres, including FTS via search_tsv. Runs
-// only with TEST_DATABASE_URL set (mailbridge_test). Principals/claims stay on
-// the leg's sync sqlite auth store; copyAccounts mirrors users+mailboxes into pg
-// so the scope joins resolve there too.
+// Same scenarios against the postgres adapter (recon P4; claims pg-native since
+// P8): the message repos must behave identically on ctx.dbx = postgres, including
+// FTS via search_tsv. Runs only with TEST_DATABASE_URL set (mailbridge_test).
+// Principals AND mailbox claims land directly in pg (auth + mailboxes stores run
+// on ctx.dbx), so the scope joins resolve on pg rows with no mirroring step.
 describe("recon messages on postgres (TEST_DATABASE_URL)", () => {
   let pg: PgStore | null = null;
   beforeAll(async () => {
@@ -300,10 +300,10 @@ describe("recon messages on postgres (TEST_DATABASE_URL)", () => {
     const db = pg!.db;
     const ctx = makeCtx({ MAILBRIDGE_KEY_DEV: DEV_KEY }, db);
     const app = createApp(ctx);
+    await resetMailboxes(db);
     const admin = await login(app, "mazin.biviji1@gmail.com");
     const user = await login(app, "mazinbot26@gmail.com");
     const mbxId = await claim(app, admin, "pgadmbox");
-    await copyAccounts(db, ctx.db);
     const emailId = await inject(ctx, "pgadmbox@getzoro.com", "pg t06 visible");
 
     // user principal (no mailboxes): empty list, detail 404
@@ -328,9 +328,9 @@ describe("recon messages on postgres (TEST_DATABASE_URL)", () => {
     const db = pg!.db;
     const ctx = makeCtx({ MAILBRIDGE_KEY_DEV: DEV_KEY }, db);
     const app = createApp(ctx);
+    await resetMailboxes(db);
     const admin = await login(app, "mazin.biviji1@gmail.com");
     await claim(app, admin, "pgqbox");
-    await copyAccounts(db, ctx.db);
     await inject(ctx, "pgqbox@getzoro.com", "pg t06 probe alpha");
     await inject(ctx, "pgqbox@getzoro.com", "pg t06 beta");
     await inject(ctx, "pgqbox@getzoro.com", "pg t06 probe gamma");
@@ -353,12 +353,12 @@ describe("recon messages on postgres (TEST_DATABASE_URL)", () => {
     const db = pg!.db;
     const ctx = makeCtx({ MAILBRIDGE_KEY_DEV: DEV_KEY }, db);
     const app = createApp(ctx);
+    await resetMailboxes(db);
     const admin = await login(app, "mazin.biviji1@gmail.com");
     const user = await login(app, "mazinbot26@gmail.com");
     await claim(app, admin, "pgguardbox");
     const adminMail = await inject(ctx, "pgguardbox@getzoro.com", "pg t06 guard");
     await claim(app, user, "pgownbox");
-    await copyAccounts(db, ctx.db);
     const ownMail = await inject(ctx, "pgownbox@getzoro.com", "pg t06 own");
 
     // stranger: 404 on read and delete; owner's rows untouched

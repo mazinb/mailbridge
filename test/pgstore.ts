@@ -1,4 +1,3 @@
-import { DatabaseSync } from "node:sqlite";
 import { PostgresDb } from "../src/store/db/postgres.js";
 import { migratePg } from "../src/store/pgmigrate.js";
 import type { Db } from "../src/store/db/types.js";
@@ -41,34 +40,12 @@ export async function pgStore(): Promise<PgStore | null> {
 }
 
 /**
- * Recon legs (P4, reworked in P7): since the auth store moved behind dbx, the
- * legs' logins/sessions land directly in pg (ctx.dbx) — users and sessions are
- * already pg rows by the time this runs. Only mailbox claims are still legacy
- * sync on the leg's sqlite store, so mirror just the mailboxes; the pg users
- * they reference were created by the login upsert (email-keyed, stable ids
- * across a file's its).
+ * Per-it mailbox reset for the recon legs (P8): claims are pg-native now (the
+ * mailboxes store runs on ctx.dbx), so each it clears mailboxes + their
+ * message links for a clean slate while users/sessions — and the login cookies
+ * they authenticate — survive. The former copyAccounts mirror did this
+ * implicitly via its TRUNCATE; the reset is its whole remaining job.
  */
-export async function copyAccounts(pg: Db, auth: DatabaseSync): Promise<void> {
-  // mailboxes CASCADE clears message_mailboxes links from earlier its; users and
-  // their pg sessions must survive (the cookies issued by login() authenticate).
+export async function resetMailboxes(pg: Db): Promise<void> {
   await pg.exec("TRUNCATE mailboxes RESTART IDENTITY CASCADE");
-  const mailboxes = auth
-    .prepare("SELECT id, user_id, local_part, domain, address, display_name, created_at, released_at FROM mailboxes")
-    .all() as {
-    id: string;
-    user_id: string;
-    local_part: string;
-    domain: string;
-    address: string;
-    display_name: string | null;
-    created_at: string;
-    released_at: string | null;
-  }[];
-  for (const m of mailboxes) {
-    await pg.query(
-      `INSERT INTO mailboxes (id, user_id, local_part, domain, address, display_name, created_at, released_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (id) DO NOTHING`,
-      [m.id, m.user_id, m.local_part, m.domain, m.address, m.display_name, m.created_at, m.released_at],
-    );
-  }
 }

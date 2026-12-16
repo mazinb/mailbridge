@@ -110,7 +110,7 @@ export function messagesRoutes(ctx: Ctx): Hono<PrincipalVars> {
     const p = c.get("principal");
     const db = dbx(ctx);
     const mailboxId = fixedMailboxId ?? c.req.query("mailbox_id") ?? undefined;
-    if (fixedMailboxId && !mailboxVisible(ctx, p, fixedMailboxId)) {
+    if (fixedMailboxId && !(await mailboxVisible(ctx, p, fixedMailboxId))) {
       return apiError(404, "not_found", "Mailbox not found");
     }
 
