@@ -84,7 +84,7 @@ components:
 paths:
   /app/connect:
     get:
-      summary: App connect. Signed out -> Google sign-in, then back here. Signed in -> "Connect Zoro local agent?" confirm page. Query redirect_uri (allow-listed, exact: zoroagent://recon-callback) and state (echoed back). 400 page for a redirect_uri not on the allow-list.
+      summary: 'App connect. Signed out -> Google sign-in, then back here. Signed in -> "Connect Zoro local agent?" confirm page. Query redirect_uri (allow-listed, exact: zoroagent://recon-callback) and state (echoed back). 400 page for a redirect_uri not on the allow-list.'
       parameters:
         - { name: redirect_uri, in: query, required: true, schema: { type: string } }
         - { name: state, in: query, required: false, schema: { type: string } }
