@@ -150,6 +150,26 @@ const sideEffectCountsPg = async (db: Db, emailId: string): Promise<Record<strin
   };
 };
 
+/**
+ * Wait until the background rule runner (fired async on email.received by
+ * startRuleRunner) has settled for this message. Its final act is folding
+ * rule_runs into inbound.processing_status, so a terminal status means every
+ * rule_runs/derived/tag write is done. processRawObject's own recompute always
+ * lands before inject() resolves; if the runner instead finished before that
+ * recompute, its fold was overwritten and the timeout path below is the
+ * already-settled case.
+ */
+const waitForRuleRunner = async (db: Db, emailId: string, timeoutMs = 5000): Promise<void> => {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const row = await db.one("SELECT processing_status FROM inbound WHERE id = $1", [emailId]);
+    const status = (row?.processing_status as string | null) ?? null;
+    if (status === "processed" || status === "error") return;
+    if (Date.now() > deadline) return;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+};
+
 /** Fake ctx.fetch recording every call (webhook/forward send paths). */
 function recordFetch(ctx: Ctx): { calls: { url: string; method: string }[] } {
   const calls: { url: string; method: string }[] = [];
@@ -405,7 +425,8 @@ describe("P1 on postgres (TEST_DATABASE_URL)", () => {
     expect(rule.org_id).toBe(orgId); // rules.org_id backfill/creation on pg
 
     const hit = await inject(ctx, "p1pgbox@getzoro.com", "pg stmt pdf", true);
-    const calls = recordFetch(ctx);
+    await waitForRuleRunner(db, hit); // background rule run must not land inside the dry-run window
+    const calls = recordFetch(ctx); // installed after the background run: only the dry run is observed
     const before = await sideEffectCountsPg(db, hit);
     const dry = (await json(await app.request(`/v1/rules/${rule.id}/test`, { method: "POST", ...J(user, { message_id: hit }) }))) as {
       matched: boolean;
