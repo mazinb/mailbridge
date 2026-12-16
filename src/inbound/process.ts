@@ -6,6 +6,23 @@ import { acceptedRecipients, resolveTargets } from "../match.js";
 import { emitEvent } from "../events/store.js";
 import { recomputeProcessing } from "../recon/processing.js";
 
+/**
+ * T06: link the message to every ACTIVE mailbox addressed by to/cc/envelope.
+ * Runs once, at ingest — mail that arrived before a claim is never back-filled
+ * (a new owner must not see the address's earlier mail); admins reach it via
+ * `?scope=unclaimed`.
+ */
+function linkMailboxes(ctx: Ctx, emailId: string, recipients: string[]): void {
+  if (recipients.length === 0) return;
+  const placeholders = recipients.map(() => "?").join(",");
+  const boxes = ctx.db
+    .prepare(`SELECT id FROM mailboxes WHERE released_at IS NULL AND address IN (${placeholders})`)
+    .all(...recipients) as { id: string }[];
+  if (boxes.length === 0) return;
+  const ins = ctx.db.prepare("INSERT OR IGNORE INTO message_mailboxes (email_id, mailbox_id) VALUES (?,?)");
+    for (const b of boxes) ins.run(emailId, b.id);
+}
+
 
 function addrList(a: ParsedMail["to"]): string[] {
   const arr = Array.isArray(a) ? a : a ? [a] : [];
@@ -78,6 +95,7 @@ export async function processRawObject(ctx: Ctx, key: string): Promise<ProcessRe
     (parsed.date ?? new Date()).toISOString(),
   );
   ctx.db.prepare("UPDATE inbound SET thread_key=? WHERE id=?").run(threadKeyFor(parsed.subject), emailId);
+  linkMailboxes(ctx, emailId, recipients);
 
   for (const [i, a] of parsed.attachments.entries()) {
     const id = "att_" + randomUUID().replace(/-/g, "");

@@ -77,6 +77,7 @@ CREATE TABLE IF NOT EXISTS message_mailboxes (
   email_id TEXT NOT NULL, mailbox_id TEXT NOT NULL, PRIMARY KEY (email_id, mailbox_id)
 );
 CREATE INDEX IF NOT EXISTS idx_message_mailboxes_mailbox ON message_mailboxes(mailbox_id);
+CREATE INDEX IF NOT EXISTS idx_message_mailboxes_email ON message_mailboxes(email_id);
 `;
 
 /** Columns added after the initial schema. ALTERs are guarded so migrate() is idempotent. */
