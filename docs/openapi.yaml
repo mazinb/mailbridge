@@ -82,6 +82,30 @@ components:
         name: { type: string }
         message: { type: string }
 paths:
+  /auth/google:
+    get:
+      tags: [recon-auth]
+      summary: Start Google sign-in (redirects to Google)
+      responses:
+        '302': { description: Redirect to accounts.google.com with a signed state cookie }
+  /auth/google/callback:
+    get:
+      tags: [recon-auth]
+      summary: Google sign-in callback; sets the recon_session cookie and redirects to /
+      parameters:
+        - { name: code, in: query, schema: { type: string } }
+        - { name: state, in: query, schema: { type: string } }
+      responses:
+        '302': { description: Signed in, redirect to / }
+        '400': { description: State mismatch/expired or Google error (HTML) }
+        '403': { description: Email not verified or not on the allow list (HTML) }
+  /login:
+    get:
+      tags: [recon-ui]
+      summary: Login page with a "Continue with Google" button (magic-link form only on loopback dev)
+      responses:
+        '200': { description: HTML login page }
+        '302': { description: Already signed in, redirect to / }
   /v1/messages:
     get:
       tags: [mailbox]

@@ -189,3 +189,15 @@ recon:
 Visual workflow builder (or Dify as the builder, calling mailbridge via webhook + API key), real pdf_unlock (qpdf),
 parsers, outbound send per mailbox (reply/forward, AgentMail-style), drafts, custom domains per user, Zoro reading
 its mobile mailbox from mailbridge instead of Resend.
+
+
+## 7. Sign-in: Google (added 2026-12-16, Mazin 13:32 "same Google login as before")
+
+- Primary login is Google sign-in, reusing the OAuth client of the old Recon MVP (client id 579874786988-...apps.googleusercontent.com).
+  Its redirect URI https://recon.getzoro.com/auth/google/callback is already registered (checked: Google accepts it, a bogus URI gives redirect_uri_mismatch).
+- GET /auth/google -> Google (openid email profile, state in signed HttpOnly cookie recon_oauth, 10 min).
+- GET /auth/google/callback -> checks state, exchanges the code, requires a verified email that is in recon.allowed_signups,
+  upserts the user (is_admin from recon.admins, same as magic link), creates a session row and sets recon_session, redirects to /.
+- Secrets: GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET (optional GOOGLE_REDIRECT_URI) from ~/projects/mailbridge/.secrets/google.env, passed into the container. Never logged.
+- The magic link stays as a dev-only fallback: its form is shown on /login only for loopback requests (no cf-connecting-ip header).
+- Cloudflare Email Sending for magic links was dropped (Mazin 13:32); nothing was changed for it.
