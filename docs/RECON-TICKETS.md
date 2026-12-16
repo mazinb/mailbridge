@@ -137,3 +137,134 @@ Verified live 2026-12-16 09:44 +07: probe to x@in.getzoro.com → inbound row un
 ## T15 — live magic link + real-email e2e
 **Goal:** magic_link.provider gateway (agent-mail-gateway on the head, from mazinbot26@gmail.com; allowed recipients = recon.allowed_signups), then full e2e.
 **Accept:** Mazin requests a link at https://recon.getzoro.com/login for mazin.biviji1@gmail.com, receives it, logs in, claims an address; a real email from mazinbot26@gmail.com to that address appears in his /mailboxes/:id within 2 min, and the dashboard Unprocessed tile goes up by one; mazinbot26's session does not see it.
+
+
+---
+
+# Added Dec 16 12:36 +07 — Mazin: "Remove all the recon dashboard junk. Just focus on our UI when logged in. Safe to delete everything payd related and full repurpose that db for our project."
+
+Old Recon MVP today: recon.getzoro.com is served by the llm-playground tunnel (62a97d2f…) → systemd user unit
+recon-mvp.service on 127.0.0.1:8146, code ~/projects/recon-mvp (untracked in the ~ home git repo, 1.1 MB).
+DB: container recon-pg (postgres:17, 127.0.0.1:5433), role/db "recon", 8 tables, ~8 MB. Mazin approved deleting it.
+Order: T11 → T12 → T13 → **R1 → R2 → R3** → T14 (reworked below) → T15.
+R2 and R3 may start only after R1's backups are verified. Do NOT migrate mailbridge from SQLite to Postgres (Mazin deciding).
+
+## R1 — back up the old Recon MVP (no deletion)
+**Goal:** reversible backups before any removal.
+**Steps:** mkdir -p ~/backups;
+\`docker exec recon-pg pg_dumpall -U recon | gzip > ~/backups/recon-pg-$(date +%Y%m%d).sql.gz\` (pg_dumpall keeps roles);
+\`tar -C ~/projects -czf ~/backups/recon-mvp-$(date +%Y%m%d).tgz recon-mvp\`;
+also copy ~/.config/systemd/user/recon-mvp.service into ~/backups.
+**Accept:** \`gzip -t\` ok; \`zcat … | grep -c '^CREATE TABLE'\` ≥ 8; \`tar -tzf\` lists recon-mvp/app/server.js and app/lib/schema.sql; sha256sum of both files logged in HERMES-STATUS. Nothing stopped or removed.
+
+## R2 — retire recon-mvp.service and app code (only after R1 verified)
+**Steps:** \`systemctl --user disable --now recon-mvp.service\`; remove ~/.config/systemd/user/recon-mvp.service; \`systemctl --user daemon-reload\`;
+check \`git -C ~ ls-files projects/recon-mvp\` is empty (untracked today) and remove ~/projects/recon-mvp (if it ever became tracked: normal commit, no rewrite).
+Leave container recon-pg running (handled in R3). Do not touch the llm-playground tunnel config/service; note its stale recon ingress line in HERMES-STATUS for later cleanup.
+**Accept:** unit gone/inactive; \`ss -ltn | grep :8146\` empty; ~/projects/recon-mvp absent; backups from R1 still present.
+
+## R3 — repurpose recon-pg: drop Payd, create mailbridge DB + role (only after R1 verified)
+**Steps:** in recon-pg, drop database \`recon\` and role \`recon\` (Payd schema + data) — approved by Mazin; create role \`mailbridge\` with a random password (\`openssl rand -hex 24\`) and database \`mailbridge\` owned by it;
+write ~/projects/mailbridge/.secrets/recon-pg.env (chmod 600, git-ignored) with PGHOST=127.0.0.1 PGPORT=5433 PGDATABASE=mailbridge PGUSER=mailbridge PGPASSWORD=…; never print the password.
+Keep container recon-pg as is otherwise (port, volume). Mailbridge keeps using SQLite.
+**Accept:** \`docker exec recon-pg psql -U mailbridge -d mailbridge -Atc 'select current_database()'\` → mailbridge; \`\\l\` shows no \`recon\` db; no \`recon\` role; .secrets/recon-pg.env mode 600 and ignored by git.
+
+## T14 (reworked) — recon.getzoro.com → mailbridge tunnel
+**Goal:** public UI/API at https://recon.getzoro.com via the **mailbridge** tunnel 36622475.
+**Steps:** (1) rotate dev defaults MAILBRIDGE_KEY_DEV / MAILBRIDGE_SESSION_SECRET / MAILBRIDGE_FILE_SECRET in .env (never print) + startup check refusing defaults when recon.public_url is https;
+(2) app guard: Host recon.getzoro.com → 404 for /ingest, /dev, /admin, /files, /emails;
+(3) add ingress to ~/projects/mailbridge/.runtime/cloudflared-mailbridge.yml before the final 404:
+\`\`\`
+  - hostname: recon.getzoro.com
+    path: ^/(ingest|dev|admin|files|emails)(/|$)
+    service: http_status:404
+  - hostname: recon.getzoro.com
+    service: http://127.0.0.1:8790
+\`\`\`
+(4) DNS: change ONLY the recon.getzoro.com CNAME to 36622475-2fdf-4cd9-9055-6c91c8801750.cfargotunnel.com (proxied). No other record.
+(5) \`systemctl --user restart cloudflared-mailbridge\` (only this unit). llm-playground tunnel untouched.
+(6) recon.public_url = https://recon.getzoro.com in dev config.
+(7) Logged-out GET / (and any UI path) → the mailbridge /login page; logged-in → our dashboard. No old Recon/Payd pages.
+**Accept:** \`curl -s https://recon.getzoro.com/login | grep -o '<title>[^<]*'\` shows the mailbridge/recon login (not "settlement reconciliation"); \`/\` logged out → login page (200 or 302 /login); with session → dashboard with Processed/Errors/Unprocessed; \`/ingest/raw\`, \`/dev/inbound\` → 404; \`https://mailbridge-ingest.getzoro.com/ingest/raw\` unsigned → 400 still; public POST /auth/magic-link → 202 with no dev_link; \`dig +short\` unchanged pattern (proxied).
+
+
+---
+
+# Added Dec 16 12:37 +07 — Mazin: switch mailbridge to Postgres NOW, before finishing the rest.
+
+Revised order: **T11 → R1 → R2 → R3 → P1 … P13 → T12 → T13 → T14 (reworked) → T15.**
+(Supersedes "Do NOT migrate mailbridge from SQLite to Postgres" above.)
+
+## Postgres decisions
+- **Driver:** \`postgres\` (porsager/postgres.js): small, no native deps, tagged-template queries, built-in pooling and transactions.
+- **Connection:** \`DATABASE_URL\` from env (file ~/projects/mailbridge/.secrets/recon-pg.env, chmod 600). If unset, the app keeps using SQLite
+  (so existing tests and rollback still work) until the cutover ticket, after which Postgres is the default.
+- **Abstraction:** new \`src/store/db/\` with interface \`Db\` { query(sql, params) → rows; one(...); exec(...); tx(fn); close() } and two adapters:
+  \`sqlite.ts\` (wraps the current node:sqlite, sync wrapped in Promise) and \`postgres.ts\`. Repositories per module (\`src/store/repos/*.ts\`) hold the SQL;
+  handlers call repositories, never raw SQL. SQL uses \`$1\` placeholders in repos; the sqlite adapter rewrites to \`?\`.
+- **Migrations:** \`migrations/pg/NNNN_name.sql\`, applied by \`scripts/migrate-pg.ts\` (\`npm run migrate:pg\`), tracked in \`schema_migrations\`, run at container start.
+- **Search:** \`inbound.search_tsv tsvector GENERATED ALWAYS AS (to_tsvector('simple', coalesce(subject,'')||' '||coalesce(from_addr,'')||' '||coalesce(text,''))) STORED\` + GIN index; query \`websearch_to_tsquery('simple', $q)\`.
+- **Tests:** \`TEST_DATABASE_URL\` → database \`mailbridge_test\` in recon-pg (127.0.0.1:5433). Each test file migrates a fresh schema (drop/create schema or truncate).
+  No testcontainers (memory). Tests still run on SQLite while both adapters exist; after cutover, the suite runs on Postgres.
+- **Types:** keep ids TEXT, timestamps as ISO text or timestamptz (choose timestamptz, serialize to ISO in repos), JSON columns → jsonb, booleans → boolean.
+- **Rules:** one ticket per module, full \`npm test\` green at the end of each; one sub-agent at a time; never print DATABASE_URL/passwords.
+
+## P1 — data-layer abstraction + postgres driver
+**Goal:** add \`postgres\` dependency; \`src/store/db/{types,sqlite,postgres}.ts\`; ctx gains \`dbx: Db\` (async) next to existing \`db\` (sqlite). No behavior change.
+**Accept:** vitest test/db-adapter.test.ts: same query round-trips on sqlite :memory: and on mailbridge_test; tx rolls back on error. Full npm test green. tsc clean.
+
+## P2 — Postgres schema + migration runner
+**Goal:** migrations for ALL current tables: sends, idempotency, suppressions, inbound (+read_at, thread_key, deleted_at, processing_status, processing_error, processed_at, search_tsv), attachments, deliveries, events, workflow_runs, email_tags, users, login_tokens, sessions, api_keys_user, mailboxes, message_mailboxes (+ any rules/secrets/webhooks tables if present). Indexes equivalent to SQLite. GIN on search_tsv.
+\`scripts/migrate-pg.ts\` idempotent.
+**Accept:** \`npm run migrate:pg\` twice → second run applies 0; \`\\dt\` in mailbridge_test lists every table; test/migrate-pg.test.ts checks table list + GIN index exists.
+
+## P3 — port inbound/ingest store
+**Goal:** processRawObject, ingest routes, dev injector, object index writes go through repositories on \`dbx\`.
+**Accept:** pipeline/ingest/injector tests green on both adapters (parametrized or TEST_DB=pg); signed POST /ingest/raw still works on :8790 (still SQLite until cutover).
+
+## P4 — port messages / threads / attachments (+ search)
+**Goal:** /v1/messages*, raw, attachments, threads, read/delete, FTS search → tsvector query on pg.
+**Accept:** recon-messages + recon-attachments tests green on pg; search "probe" returns the same ids as SQLite FTS5 for fixture data.
+
+## P5 — port events + SSE
+**Accept:** events tests green on pg; /v1/events and /v1/events/stream work.
+
+## P6 — port workflows + deliveries/dispatch + processing status
+**Accept:** workflows tests green on pg; processing.test.ts green on pg.
+
+## P7 — port auth / sessions / api keys / principal
+**Accept:** recon-auth + recon-apikeys tests green on pg.
+
+## P8 — port mailboxes / claims + message_mailboxes linking + scope
+**Accept:** recon-mailboxes + recon-messages scoping tests green on pg.
+
+## P9 — port stats + UI routes (dashboard, claim, mailbox/message views, admin /ui)
+**Accept:** recon-stats + recon-ui* tests green on pg.
+
+## P10 — port remaining (sending /emails, receiving, admin, files) + remove direct sqlite calls
+**Accept:** \`grep -rn "ctx.db\\." src | wc -l\` → 0 outside sqlite adapter; full npm test green on pg.
+
+## P11 — data migration script SQLite → Postgres
+**Goal:** \`scripts/sqlite-to-pg.ts\`: copy every table from data/mailbridge.db into the \`mailbridge\` pg db (idempotent upsert by PK), reset sequences (workflow_runs, deliveries ids), rebuild search_tsv (generated). Read-only on SQLite.
+**Accept:** per-table counts printed side by side and equal (inbound, attachments, events, users, sessions, mailboxes, message_mailboxes, …); spot-check one probe row's subject/sha256.
+
+## P12 — cutover :8790 to Postgres
+**Goal:** compose passes DATABASE_URL (env_file .secrets/recon-pg.env) and runs migrations at start; container connects to recon-pg via host gateway (add \`extra_hosts: host.docker.internal:host-gateway\` or use host network only if needed; recon-pg listens on 127.0.0.1:5433 — prefer attaching mailbridge-dev to recon-pg's docker network and using the container name). SQLite file kept untouched as backup.
+**Accept:** /health 200 with \`"db":"postgres"\`; counts in API equal pre-cutover; login with existing session jars still works; inject a test mail → appears; rollback = remove DATABASE_URL and rebuild.
+
+## P13 — docs
+README + docs/RECON.md: Postgres setup, migrations, backup/restore, rollback.
+
+
+---
+
+# Revised Dec 16 12:38 +07 — Mazin: reuse the old db structure; UI owned separately
+
+- **R2 is cancelled as a deletion of the DB.** R2 = stop/disable recon-mvp.service and remove its unit + ~/projects/recon-mvp/app code only, after R1 backup verified.
+- **R3 revised:** do NOT drop the old \`recon\` database/role. Create database \`mailbridge\` + role \`mailbridge\` and \`mailbridge_test\` in recon-pg;
+  credentials in ~/projects/mailbridge/.secrets/recon-pg.env (600). Build on the old structure per **docs/RECON-DB-MAPPING.md**.
+- **UI:** Hermes does no UI tickets. T09–T11 are done. A separate UI helper works on branch feat/recon-ui (worktree ~/projects/mailbridge-recon-ui),
+  touching only UI files and static assets. Hermes must not edit src/recon/ui/** except where a Postgres port strictly requires it (P9) — prefer keeping UI handlers calling repositories.
+- **API contract:** docs/openapi.yaml + docs/RECON.md. Any endpoint shape change updates openapi.yaml in the same commit.
+
+Revised order: T11 (done) → R1 → R2 → R3 → P1 … P13 → T12 (API part only) → T13 → T14 (reworked) → T15.
