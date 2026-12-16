@@ -13,7 +13,7 @@ import { scopeSql } from "../scope.js";
  * cookie and pages; nothing here reads or writes `mailbridge_ui`.
  */
 
-const esc = (s: unknown): string =>
+export const esc = (s: unknown): string =>
   String(s ?? "")
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
@@ -30,7 +30,7 @@ const statusBadge = (s: string | null): string => {
 };
 
 /** Same visual language as the /ui admin layout (styles) and its vendored htmx asset. */
-function page(title: string, headerExtra: string, mainHtml: string): string {
+export function page(title: string, headerExtra: string, mainHtml: string): string {
   return `<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${esc(title)} · recon</title>
@@ -169,7 +169,7 @@ export function reconUiRoutes(ctx: Ctx): Hono {
     const main = dashboardMain(p, counts, recent, mailboxes, activeMailbox, unclaimed);
     // htmx mailbox switcher: swap just the main region, keep the shell.
     if (c.req.header("hx-request") === "true") return c.html(main);
-    return c.html(page("Dashboard", ``, main));
+    return c.html(page("Dashboard", `<a href="/mailboxes">Mailboxes</a>`, main));
   });
 
   return app;
