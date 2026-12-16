@@ -211,3 +211,10 @@ its mobile mailbox from mailbridge instead of Resend.
 - POST /app/connect: Connect creates a per-device key (mbk_, stored as sha256 like other user keys) named "iOS app - <date>" and returns a page that opens redirect_uri?key=...&state=...&email=.... Cancel returns redirect_uri?error=access_denied&state=....
 - GET /settings/keys: lists the signed-in user's live API keys (prefix only) with Revoke. POST /settings/keys/{id}/revoke revokes one (CSRF). Linked as "App keys" in the top nav.
 - All reads and writes go through src/store/repos/auth.ts, so it works on SQLite and Postgres. Tests: test/recon-app-connect.test.ts (SQLite + pg legs).
+
+## Postgres cutover (P12, 16 Dec 2026 19:55 +07)
+- :8790 now runs on Postgres (recon-pg, database mailbridge). docker-compose.dev.yml loads DATABASE_URL from .secrets/recon-pg-docker.env (git-ignored, chmod 600), which is .secrets/recon-pg.env with the host changed to recon-pg:5432.
+- recon-pg was attached to the compose network: docker network connect mailbridge_default recon-pg (it stays on the default bridge too). If recon-pg is recreated, run that again.
+- Data was copied from the SQLite snapshot ~/backups/mailbridge-pre-pg-20261216-1954/mailbridge-snapshot.db with scripts/sqlite-to-pg.ts; all 19 tables matched. The SQLite file data/mailbridge.db is kept untouched.
+- Writes after the cutover go only to Postgres.
+- Rollback: remove the .secrets/recon-pg-docker.env entry from docker-compose.dev.yml, then docker compose -f docker-compose.dev.yml up -d --no-build --force-recreate mailbridge-dev. The app returns to data/mailbridge.db.

@@ -11,6 +11,8 @@ services:
         required: false
       - path: .secrets/rules.env
         required: false
+      - path: .secrets/recon-pg-docker.env
+        required: false
     environment:
       MAILBRIDGE_CONFIG: /config/mailbridge.dev.yaml
       MAILBRIDGE_KEY_DEV: ${MAILBRIDGE_KEY_DEV:-dev-admin-changeMe}
