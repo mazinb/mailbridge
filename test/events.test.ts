@@ -17,9 +17,10 @@ import { buildMime } from "../src/send/mime.js";
 
 const KEY = "mb_admin";
 
-function makeCtx(fetchImpl: typeof fetch = fetch) {
+function makeCtx(fetchImpl: typeof fetch = fetch, cfgYaml?: string) {
   const cfg = parseConfig(
-    `
+    cfgYaml ??
+      `
 server: { base_url: "http://mb.test" }
 send: { provider: log, allowed_from_domains: ["example.com"] }
 inbound: { accept: ["*@example.com"], store: local }
@@ -114,6 +115,33 @@ describe("emit points", () => {
     const rows = ctx.db.prepare("SELECT type, email_id FROM events ORDER BY id").all() as { type: string; email_id: string | null }[];
     expect(rows).toHaveLength(3);
     expect(rows.every((r) => typeof r.email_id === "string" && r.email_id.length > 0)).toBe(true);
+  });
+
+  it("email.received fires for unrouted mail (accepted recipient, no matching route)", async () => {
+    const ctx = makeCtx(
+      undefined,
+      `
+server: { base_url: "http://mb.test" }
+send: { provider: log, allowed_from_domains: ["example.com"] }
+inbound: { accept: ["*@example.com"], store: local }
+api_keys:
+  - { name: admin, key_env: ADMIN_KEY, scopes: [admin] }
+targets:
+  zoro: { url: "https://zoro.test/hook", secret_env: HOOK_SECRET }
+routes:
+  - { name: alice-only, match: { to: ["alice@example.com"] }, targets: [zoro] }
+`,
+    );
+    const types: string[] = [];
+    ctx.bus.on("*", (e) => void types.push(e.type));
+    const raw = await buildMime({ from: "Mazin <mazin@gmail.test>", to: "bob@example.com", subject: "unrouted", text: "b" });
+    await (ctx.store as unknown as { put: (k: string, c: Buffer, t: string) => Promise<void> }).put("raw/u1", raw, "message/rfc822");
+    const res = await processRawObject(ctx, "raw/u1");
+    expect(res.status).toBe("unrouted");
+    expect(res.deliveries).toEqual([]);
+    expect(types).toEqual(["email.received"]);
+    const row = ctx.db.prepare("SELECT type, email_id FROM events").get() as { type: string; email_id: string };
+    expect(row).toEqual({ type: "email.received", email_id: res.emailId });
   });
 
   it("email.sent fires on the send API path", async () => {

@@ -93,7 +93,7 @@ export async function processRawObject(ctx: Ctx, key: string): Promise<ProcessRe
   ctx.log("inbound processed", { emailId, status, targets, attachments: parsed.attachments.length, to: recipients.length });
 
   const attMeta = parsed.attachments.map((a) => ({ filename: a.filename ?? null, content_type: a.contentType, size: a.size }));
-  if (status === "routed") {
+  if (status === "routed" || status === "unrouted") {
     await emitEvent(ctx, "email.received", { emailId, source: "inbound", subject: parsed.subject ?? null, data: { from, to, cc, size: raw.length, attachments: attMeta } });
   } else if (status === "ignored") {
     await emitEvent(ctx, "email.ignored", { emailId, source: "inbound", subject: parsed.subject ?? null, data: { from, to, recipients } });
