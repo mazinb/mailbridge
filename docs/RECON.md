@@ -152,7 +152,7 @@ alongside the existing YAML workflows (which remain admin/system-level).
 | GET/POST | /v1/webhooks | {url, events:["email.received","message.processed","message.error"], mailbox_ids?} → secret \`whsec_…\` shown once |
 | GET/PATCH/DELETE | /v1/webhooks/:id | |
 | POST | /v1/webhooks/:id/test | sends a signed sample |
-Signed with the existing Svix scheme (src/svix.ts); delivery via the existing deliveries table with target \`wh:<id>\`.
+Signed with the existing Svix scheme (src/svix.ts); delivery via the existing deliveries table with target `wh:<id>:<event>` — one delivery per webhook PER EVENT (UNIQUE(email_id, target) includes the event) and the payload matches the event that queued the delivery: `email.received` (Resend shape), `message.processed`, or `message.error` (carrying the processing error). Rows queued before the per-event fix have bare `wh:<id>` targets and deliver the `email.received` payload.
 
 ### Events
 \`GET /v1/events\` and \`/v1/events/stream\` keep working; for user principals they are filtered to events whose email_id is in scope.
@@ -218,5 +218,5 @@ its mobile mailbox from mailbridge instead of Resend.
 - Data was copied from the SQLite snapshot ~/backups/mailbridge-pre-pg-20261216-1954/mailbridge-snapshot.db with scripts/sqlite-to-pg.ts; all 19 tables matched. The SQLite file data/mailbridge.db is kept untouched.
 - Writes after the cutover go only to Postgres.
 - Schema: `migrations/pg/*.sql` applied by `npm run migrate:pg` (idempotent `schema_migrations` ledger); the app reads/writes it through the shared repos in `src/store/repos/` — SQLite (`src/store/db/sqlite.ts`) remains the fallback and the env-less test path. Search is the stored `search_tsv` tsvector + GIN index.
-- Backup/restore: `docker exec recon-pg pg_dump -U mailbridge mailbridge | gzip > ...sql.gz`, restore with `gunzip -c ... | docker exec -i recon-pg psql -U mailbridge -d mailbridge`. Tests use the `mailbridge` database in the same instance via `TEST_DATABASE_URL`.
+- Backup/restore: `docker exec recon-pg pg_dump -U mailbridge mailbridge | gzip > ...sql.gz`, restore with `gunzip -c ... | docker exec -i recon-pg psql -U mailbridge -d mailbridge`. Tests use the `mailbridge_test` database in the same instance via `TEST_DATABASE_URL` (the live app database is `mailbridge`; both are owned by the `mailbridge` role from `.secrets/recon-pg.env`).
 - Rollback: remove the .secrets/recon-pg-docker.env entry from docker-compose.dev.yml, then docker compose -f docker-compose.dev.yml up -d --no-build --force-recreate mailbridge-dev. The app returns to data/mailbridge.db (snapshot the pg db first — post-cutover pg writes are not in it).

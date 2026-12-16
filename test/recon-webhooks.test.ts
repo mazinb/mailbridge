@@ -176,8 +176,74 @@ describe("recon webhooks: CRUD, fan-out, signed delivery (sqlite)", () => {
     const evts = ctx.db.prepare("SELECT type, COUNT(*) n FROM events WHERE email_id = ? AND type IN ('message.processed','message.error') GROUP BY type").all(emailId);
     expect(evts).toEqual([{ type: "message.processed", n: 1 }]);
     const dlv = ctx.db.prepare("SELECT target, status FROM deliveries WHERE email_id = ?").all(emailId) as { target: string; status: string }[];
-    expect(dlv).toEqual([{ target: `wh:${created.id}`, status: "ok" }]);
+    expect(dlv).toEqual([{ target: `wh:${created.id}:email.received`, status: "ok" }]);
     void mbx;
+  });
+
+  it("per-event deliveries: payload matches the subscribing event, one delivery per event (F1/F2)", async () => {
+    const ctx = makeCtx();
+    const app = createApp(ctx);
+    const user = await login(app, "mazinbot26@gmail.com");
+    await claim(app, user, "whkfixbox");
+
+    const procOnly = await createWebhook(app, user, { url: "http://proc.test/h", events: ["message.processed"] });
+    const both = await createWebhook(app, user, { url: "http://both.test/h", events: ["email.received", "message.processed"] });
+
+    // ingest fan-out: only the email.received leg of the both-webhook queues
+    const emailId = await inject(ctx, "whkfixbox@getzoro.com", "t13 per-event");
+    const targets = () => ctx.db.prepare("SELECT target, status FROM deliveries WHERE email_id = ?").all(emailId) as { target: string; status: string }[];
+    expect(targets()).toEqual([{ target: `wh:${both.id}:email.received`, status: "pending" }]);
+
+    let calls = recordFetch(ctx);
+    await deliverDue(ctx);
+    expect(calls).toHaveLength(1);
+    expect((JSON.parse(calls[0].body) as { type: string }).type).toBe("email.received");
+
+    // ok delivery -> processed -> fan-out queues the message.processed leg of BOTH webhooks
+    expect(targets().map((r) => r.target).sort()).toEqual(
+      [`wh:${both.id}:email.received`, `wh:${both.id}:message.processed`, `wh:${procOnly.id}:message.processed`].sort(),
+    );
+    calls = recordFetch(ctx);
+    await deliverDue(ctx);
+    expect(calls).toHaveLength(2);
+    for (const c of calls) expect((JSON.parse(c.body) as { type: string }).type).toBe("message.processed"); // F1: not email.received
+
+    // F2: one delivery per (webhook, event) — 3 rows, all settled ok
+    expect(targets().map((r) => [r.target, r.status]).sort()).toEqual(
+      [
+        [`wh:${both.id}:email.received`, "ok"],
+        [`wh:${both.id}:message.processed`, "ok"],
+        [`wh:${procOnly.id}:message.processed`, "ok"],
+      ].sort(),
+    );
+  });
+
+  it("message.error payload carries the processing error (F1)", async () => {
+    const ctx = makeCtx();
+    const app = createApp(ctx);
+    const user = await login(app, "mazinbot26@gmail.com");
+    await claim(app, user, "whkerrbox");
+    await createWebhook(app, user, { url: "http://fail.test/h", events: ["email.received"] });
+    const errWh = await createWebhook(app, user, { url: "http://err.test/h", events: ["message.error"] });
+
+    await inject(ctx, "whkerrbox@getzoro.com", "t13 err payload");
+    recordFetch(ctx, 500);
+    let now = Date.now();
+    for (let i = 0; i <= RETRY_SCHEDULE_S.length; i++) {
+      await deliverDue(ctx, now);
+      now += ((RETRY_SCHEDULE_S[i] ?? 1) + 1) * 1000;
+    } // final attempt folds the message into error -> message.error fan-out
+
+    recordFetch(ctx); // back to 200 for the error webhook's own delivery
+    const calls = recordFetch(ctx);
+    await deliverDue(ctx, now);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].url).toBe("http://err.test/h");
+    const payload = JSON.parse(calls[0].body) as { type: string; data: { email_id: string; error: string } };
+    expect(payload.type).toBe("message.error");
+    expect(payload.data.email_id).toBeTruthy();
+    expect(payload.data.error).toBe("HTTP 500");
+    void errWh;
   });
 
   it("CRUD scoping: list own only (admin sees all), secret never in reads, PATCH, soft DELETE, test endpoint signs", async () => {
@@ -263,7 +329,7 @@ describe("recon webhooks: CRUD, fan-out, signed delivery (sqlite)", () => {
       await deliverDue(ctx, now);
       now += ((RETRY_SCHEDULE_S[i] ?? 1) + 1) * 1000;
     }
-    const dlv = ctx.db.prepare("SELECT status, attempts, last_error FROM deliveries WHERE email_id = ? AND target = ?").get(emailId, `wh:${wh.id}`) as {
+    const dlv = ctx.db.prepare("SELECT status, attempts, last_error FROM deliveries WHERE email_id = ? AND target = ?").get(emailId, `wh:${wh.id}:email.received`) as {
       status: string;
       attempts: number;
       last_error: string;
@@ -317,9 +383,20 @@ describe("recon webhooks on postgres (TEST_DATABASE_URL)", () => {
     expect(calls).toHaveLength(1);
     const { id, ts, sig } = signedHeaders(calls[0]);
     expect(verifySvix({ id, timestamp: ts, signature: sig, body: calls[0].body, secret: created.secret! })).toBe(true);
-    const dlv = await db.one("SELECT status FROM deliveries WHERE email_id = $1 AND target = $2", [emailId, `wh:${created.id}`]);
+    const dlv = await db.one("SELECT status FROM deliveries WHERE email_id = $1 AND target = $2", [emailId, `wh:${created.id}:email.received`]);
     expect(dlv!.status).toBe("ok");
     const proc = await db.one("SELECT processing_status FROM inbound WHERE id = $1", [emailId]);
     expect(proc!.processing_status).toBe("processed");
+
+    // F1/F2 on pg: the ok delivery's recompute fans out a second, per-event
+    // delivery whose payload is message.processed (never email.received).
+    const calls2 = recordFetch(ctx);
+    await deliverDue(ctx);
+    expect(calls2).toHaveLength(1);
+    expect((JSON.parse(calls2[0].body) as { type: string }).type).toBe("message.processed");
+    const dlv2 = await db.one("SELECT status FROM deliveries WHERE email_id = $1 AND target = $2", [emailId, `wh:${created.id}:message.processed`]);
+    expect(dlv2!.status).toBe("ok");
+    const n = await db.one("SELECT count(*)::int AS n FROM deliveries WHERE email_id = $1", [emailId]);
+    expect(n!.n).toBe(2); // one delivery per event, not one per message
   });
 });

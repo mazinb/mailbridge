@@ -34,8 +34,20 @@ export class WebhookError extends Error {
   }
 }
 
-/** Delivery target prefix in the deliveries table (`wh:<webhook id>`). */
-export const webhookTarget = (id: string): string => `wh:${id}`;
+/** Delivery target in the deliveries table: `wh:<webhook id>:<event>` (legacy
+ *  rows from before the per-event fix have no `:<event>` suffix and always
+ *  carried the email.received payload). One delivery per (webhook, event). */
+export const webhookTarget = (id: string, event?: string): string => (event ? `wh:${id}:${event}` : `wh:${id}`);
+
+/** Split a wh: delivery target; the event defaults to email.received for
+ *  legacy `wh:<id>` rows queued by the pre-F1 code. */
+export function parseWebhookTarget(target: string): { id: string; event: string } | undefined {
+  if (!target.startsWith("wh:")) return undefined;
+  const rest = target.slice(3);
+    const sep = rest.indexOf(":");
+  if (sep === -1) return { id: rest, event: "email.received" };
+  return { id: rest.slice(0, sep), event: rest.slice(sep + 1) };
+}
 
 const isAdmin = (p: Principal): boolean => p.kind === "system" || p.isAdmin;
 
@@ -249,9 +261,10 @@ export async function webhookTargetEndpoint(ctx: Ctx, webhookId: string): Promis
  * Queue deliveries for one lifecycle event: every enabled webhook whose events
  * list contains the type and whose mailbox scope intersects the message's
  * mailboxes (NULL scope = every mailbox the owner has). Owner's mail only — a
- * webhook never sees another user's messages. The deliveries UNIQUE(email_id,
- * target) keeps it to one pending delivery per webhook per message, so
- * multi-event subscriptions fire on the first matching event.
+ * webhook never sees another user's messages. The target carries the event
+ * (`wh:<id>:<event>`), so the deliveries UNIQUE(email_id, target) admits one
+ * delivery per webhook PER EVENT and dispatch builds the payload for the event
+ * that queued it (multi-event subscriptions get one delivery per event).
  */
 export async function queueWebhookDeliveries(ctx: Ctx, emailId: string, event: string): Promise<number> {
   await ensureWebhooksSchema(ctx);
@@ -270,7 +283,7 @@ export async function queueWebhookDeliveries(ctx: Ctx, emailId: string, event: s
     const mine = links.filter((l) => l.user_id === w.user_id).map((l) => String(l.mailbox_id));
     if (mine.length === 0) continue;
     if (w.mailbox_ids && w.mailbox_ids.length > 0 && !w.mailbox_ids.some((m) => mine.includes(m))) continue;
-    await queueDelivery(db, emailId, webhookTarget(w.id), now, at);
+    await queueDelivery(db, emailId, webhookTarget(w.id, event), now, at);
     queued++;
   }
   return queued;

@@ -2,10 +2,10 @@ import type { Ctx } from "../context.js";
 import { resolveSecret } from "../config.js";
 import { nowIso } from "../db.js";
 import { signSvix } from "../svix.js";
-import { buildReceivedPayload } from "./payload.js";
+import { buildErrorPayload, buildProcessedPayload, buildReceivedPayload } from "./payload.js";
 import { emitEvent } from "../events/store.js";
 import { recomputeProcessing } from "../recon/processing.js";
-import { webhookTargetEndpoint } from "../recon/webhooks.js";
+import { parseWebhookTarget, webhookTargetEndpoint } from "../recon/webhooks.js";
 import { dbx } from "../store/repos/dbx.js";
 import { dueDeliveries, failDelivery, markDeliveryOk, rescheduleDelivery, requeueDeliveries } from "../store/repos/deliveries.js";
 
@@ -27,11 +27,19 @@ async function attempt(ctx: Ctx, d: { id: number; email_id: string; target: stri
   let body: string;
   try {
     if (d.target.startsWith("wh:")) {
-      // T13 per-user webhook target: payload from the shared builder, Svix-signed
-      // with the webhook's decrypted whsec_ secret. Same retry ladder as cfg targets.
-      const wh = await webhookTargetEndpoint(ctx, d.target.slice(3));
+      // T13 per-user webhook target: payload per the event that queued the
+      // delivery (F1 — legacy `wh:<id>` rows predate per-event targets and keep
+      // the email.received payload), Svix-signed with the webhook's decrypted
+      // whsec_ secret. Same retry ladder as cfg targets.
+      const wb = parseWebhookTarget(d.target);
+      const wh = await webhookTargetEndpoint(ctx, wb!.id);
       if (!wh) throw new Error("webhook target unavailable: " + d.target);
-      const payload = await buildReceivedPayload(ctx, d.email_id);
+      const payload =
+        wb!.event === "message.processed"
+          ? await buildProcessedPayload(ctx, d.email_id)
+          : wb!.event === "message.error"
+            ? await buildErrorPayload(ctx, d.email_id)
+            : await buildReceivedPayload(ctx, d.email_id);
       body = JSON.stringify(payload);
       const ts = Math.floor(now / 1000);
       url = wh.url;

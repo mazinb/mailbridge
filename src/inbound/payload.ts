@@ -1,7 +1,7 @@
 import type { Ctx } from "../context.js";
 import type { TargetConfig } from "../config.js";
 import { dbx } from "../store/repos/dbx.js";
-import { inboundPayloadRow } from "../store/repos/inbound.js";
+import { inboundPayloadRow, processingErrorFor } from "../store/repos/inbound.js";
 import { attachmentsForMessage } from "../store/repos/messages.js";
 
 /** The attachment entries of the `email.received` payload / receiving API, with presigned
@@ -22,6 +22,32 @@ export async function attachmentsFor(ctx: Ctx, emailId: string, ttl: number, inl
     })),
   );
 }
+
+/** Shared identity core of the message.processed / message.error payloads (F1):
+ *  the lifecycle event a per-user webhook subscribed to, with enough fields to
+ *  correlate the message without a follow-up API call. */
+async function buildProcessingPayload(ctx: Ctx, emailId: string, type: "message.processed" | "message.error") {
+  const row = await inboundPayloadRow(dbx(ctx), emailId);
+  if (!row) throw new Error("unknown email " + emailId);
+  return {
+    type,
+    created_at: new Date().toISOString(),
+    data: {
+      email_id: row.id,
+      message_id: row.message_id,
+      from: row.from_addr,
+      to: row.to,
+      subject: row.subject ?? "",
+      ...(type === "message.error" ? { error: await processingErrorFor(dbx(ctx), emailId) } : {}),
+    },
+  };
+}
+
+/** `message.processed` event payload (T13 per-user webhooks). */
+export const buildProcessedPayload = (ctx: Ctx, emailId: string) => buildProcessingPayload(ctx, emailId, "message.processed");
+
+/** `message.error` event payload, carrying the current processing error. */
+export const buildErrorPayload = (ctx: Ctx, emailId: string) => buildProcessingPayload(ctx, emailId, "message.error");
 
 /** Resend-shaped `email.received` event, plus additive fields (text, html, sha256, download_url, verdicts). */
 export async function buildReceivedPayload(ctx: Ctx, emailId: string, target?: TargetConfig) {

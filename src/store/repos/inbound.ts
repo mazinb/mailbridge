@@ -83,6 +83,11 @@ export interface InboundPayloadRow {
   received_at: string;
 }
 
+export async function processingErrorFor(db: Db, id: string): Promise<string | null> {
+  const r = await db.one("SELECT processing_error FROM inbound WHERE id = $1", [id]);
+  return (r?.processing_error as string | null) ?? null;
+}
+
 export async function inboundPayloadRow(db: Db, id: string): Promise<InboundPayloadRow | undefined> {
   const r = await db.one(
     "SELECT id, message_id, from_addr, to_json, cc_json, received_for_json, subject, text, html, text_truncated, verdicts_json, received_at FROM inbound WHERE id = $1",
