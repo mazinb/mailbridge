@@ -47,6 +47,24 @@ CREATE TABLE IF NOT EXISTS email_tags (
 CREATE INDEX IF NOT EXISTS idx_wfruns_workflow ON workflow_runs(workflow, ts);
 `;
 
+/** Recon tables (T03): users, single-use login tokens, cookie sessions. idempotent via IF NOT EXISTS. */
+const RECON_SCHEMA = `
+CREATE TABLE IF NOT EXISTS users (
+  id TEXT PRIMARY KEY, email TEXT NOT NULL UNIQUE, is_admin INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL, last_login_at TEXT
+);
+CREATE TABLE IF NOT EXISTS login_tokens (
+  token_hash TEXT PRIMARY KEY, email TEXT NOT NULL, expires_at TEXT NOT NULL,
+  used_at TEXT, created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_login_tokens_email_created ON login_tokens(email, created_at);
+CREATE TABLE IF NOT EXISTS sessions (
+  id_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, expires_at TEXT NOT NULL,
+  revoked_at TEXT, created_at TEXT NOT NULL, user_agent TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
+`;
+
 /** Columns added after the initial schema. ALTERs are guarded so migrate() is idempotent. */
 const INBOUND_EXTRA_COLUMNS: [string, string][] = [
   ["read_at", "TEXT"],
@@ -79,6 +97,7 @@ export function threadKeyFor(subject: string | null | undefined): string {
 
 /** Idempotent schema evolution: extra columns, FTS index + backfill. Safe to run on every boot and repeatedly. */
 export function migrate(db: Db): void {
+  db.exec(RECON_SCHEMA);
   const cols = new Set((db.prepare("PRAGMA table_info(inbound)").all() as { name: string }[]).map((c) => c.name));
   for (const [name, type] of INBOUND_EXTRA_COLUMNS) {
     if (!cols.has(name)) db.exec(`ALTER TABLE inbound ADD COLUMN ${name} ${type}`);

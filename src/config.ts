@@ -149,6 +149,38 @@ export const ConfigSchema = z.object({
       command_allowlist: z.array(z.string()).default([]),
     })
     .default({ dir: "config/workflows", command_allowlist: [] }),
+  /** Recon multi-user app (docs/RECON.md §5). */
+  recon: z
+    .object({
+      /** Public base URL used in magic links; https makes the session cookie Secure. */
+      public_url: z.string().default("http://localhost:8787"),
+      domain: z.string().default("getzoro.com"),
+      /** Addresses allowed to log in (202 is sent to everyone, tokens only to these). */
+      allowed_signups: z.array(z.string()).default([]),
+      /** Members of this list get is_admin at login. */
+      admins: z.array(z.string()).default([]),
+      max_mailboxes_per_user: z.number().int().positive().default(5),
+      /** Extra reserved local parts on top of the built-in list (RECON.md §2). */
+      reserved_local_parts: z.array(z.string()).default([]),
+      magic_link: z
+        .object({
+          /** log = write link to the container log; gateway = agent-mail-gateway (T15). */
+          provider: z.enum(["log", "gateway"]).default("log"),
+          /** gateway provider: env-var names holding its URL and key. */
+          url_env: z.string().optional(),
+          key_env: z.string().optional(),
+        })
+        .default({ provider: "log" }),
+    })
+    .default({
+      public_url: "http://localhost:8787",
+      domain: "getzoro.com",
+      allowed_signups: [],
+      admins: [],
+      max_mailboxes_per_user: 5,
+      reserved_local_parts: [],
+      magic_link: { provider: "log" as const },
+    }),
 });
 
 export type Config = z.infer<typeof ConfigSchema>;

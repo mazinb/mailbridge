@@ -31,3 +31,13 @@ routes:
 workflows:
   dir: /config/workflows
   command_allowlist: []
+
+# Recon app (docs/RECON.md §5)
+recon:
+  public_url: https://recon.getzoro.com
+  domain: getzoro.com
+  allowed_signups: [mazin.biviji1@gmail.com, mazinbot26@gmail.com]
+  admins: [mazin.biviji1@gmail.com]
+  max_mailboxes_per_user: 5
+  reserved_local_parts: []
+  magic_link: { provider: log }

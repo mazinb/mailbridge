@@ -7,6 +7,7 @@ import { eventsRoutes } from "./api/events.js";
 import { messagesRoutes } from "./api/messages.js";
 import { receivingRoutes } from "./api/receiving.js";
 import { ingestRoutes } from "./ingest/routes.js";
+import { reconAuthRoutes } from "./recon/auth.js";
 import { uiRoutes } from "./ui/ui.js";
 import { workflowRoutes } from "./api/workflows.js";
 
@@ -26,6 +27,7 @@ export function createApp(ctx: Ctx): Hono {
   app.route("/", adminRoutes(ctx));
   app.route("/", eventsRoutes(ctx));
   app.route("/", workflowRoutes(ctx));
+  app.route("/", reconAuthRoutes(ctx));
   app.route("/", uiRoutes(ctx));
   app.onError((err, c) => {
     ctx.log("unhandled error", { error: err.message });
