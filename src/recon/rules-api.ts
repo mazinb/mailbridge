@@ -3,6 +3,13 @@ import type { Ctx } from "../context.js";
 import { apiError } from "../auth.js";
 import { requirePrincipal, type PrincipalVars } from "./principal.js";
 import { dbx } from "../store/repos/dbx.js";
+import {
+  derivedAttachmentFile,
+  derivedAttachmentsForEmail,
+  listRuleRuns,
+  mailboxOwnedBy,
+  ruleRunOutcomesForEmail,
+} from "../store/repos/rules.js";
 import { createRule, deleteRule, getRule, listRules, RuleError, updateRule } from "./rules.js";
 import { createSecret, deleteSecret, listSecrets, secretsKey } from "./secrets.js";
 import { ensureRulesSchema } from "./rules-schema.js";
@@ -20,7 +27,7 @@ export function rulesApiRoutes(ctx: Ctx): Hono<PrincipalVars> {
     const p = c.get("principal");
     const mb = c.req.query("mailbox_id");
     if (mb && !(p.kind === "system" || p.isAdmin)) {
-      const own = await dbx(ctx).one("SELECT 1 AS x FROM mailboxes WHERE id = $1 AND user_id = $2", [mb, p.userId ?? ""]);
+      const own = await mailboxOwnedBy(dbx(ctx), mb, p.userId ?? "");
       if (!own) return apiError(404, "not_found", "mailbox not found");
     }
     return c.json({ data: await listRules(ctx, p, mb) });
@@ -50,24 +57,20 @@ export function rulesApiRoutes(ctx: Ctx): Hono<PrincipalVars> {
     const emailId = String(b.message_id ?? "");
     if (!emailId || !messageVisible(ctx, p, emailId)) return apiError(404, "not_found", "message not found");
     const n = await runRulesForEmail(ctx, emailId);
-    const runs = await dbx(ctx).query("SELECT rule_id, action, status, detail, ts FROM rule_runs WHERE email_id = $1 ORDER BY id DESC LIMIT 20", [emailId]);
+    const runs = await ruleRunOutcomesForEmail(dbx(ctx), emailId, 20);
     return c.json({ ran: n, runs });
   });
 
   app.get("/v1/rule-runs", auth, async (c) => {
     await ensureRulesSchema(ctx);
     const p = c.get("principal");
-    const where: string[] = [];
-    const params: unknown[] = [];
-    if (!(p.kind === "system" || p.isAdmin)) { params.push(p.userId ?? ""); where.push("rr.user_id = $" + params.length); }
-    for (const [q, col] of [["email_id", "rr.email_id"], ["rule_id", "rr.rule_id"]] as const) {
-      const v = c.req.query(q);
-      if (v) { params.push(v); where.push(col + " = $" + params.length); }
-    }
     const limit = Math.min(Number(c.req.query("limit") ?? 50) || 50, 200);
-    const rows = await dbx(ctx).query(
-      "SELECT rr.id, rr.rule_id, r.name AS rule_name, rr.user_id, rr.email_id, m.subject, rr.action, rr.status, rr.detail, rr.ts FROM rule_runs rr LEFT JOIN rules r ON r.id = rr.rule_id LEFT JOIN inbound m ON m.id = rr.email_id" +
-      (where.length ? " WHERE " + where.join(" AND ") : "") + " ORDER BY rr.id DESC LIMIT " + limit, params);
+    const rows = await listRuleRuns(dbx(ctx), {
+      user_id: p.kind === "system" || p.isAdmin ? undefined : p.userId ?? "",
+      email_id: c.req.query("email_id"),
+      rule_id: c.req.query("rule_id"),
+      limit,
+    });
     return c.json({ data: rows });
   });
 
@@ -100,7 +103,7 @@ export function rulesApiRoutes(ctx: Ctx): Hono<PrincipalVars> {
     const p = c.get("principal");
     const id = c.req.param("id");
     if (!messageVisible(ctx, p, id)) return apiError(404, "not_found", "message not found");
-    const rows = await dbx(ctx).query("SELECT id, source_attachment_id, filename, content_type, size, sha256, kind, created_at FROM derived_attachments WHERE email_id = $1 ORDER BY created_at", [id]);
+    const rows = await derivedAttachmentsForEmail(dbx(ctx), id);
     return c.json({ data: rows });
   });
   app.get("/v1/messages/:id/derived/:did", auth, async (c) => {
@@ -108,8 +111,7 @@ export function rulesApiRoutes(ctx: Ctx): Hono<PrincipalVars> {
     const p = c.get("principal");
     const id = c.req.param("id");
     if (!messageVisible(ctx, p, id)) return apiError(404, "not_found", "message not found");
-    const row = (await dbx(ctx).one("SELECT filename, content_type, object_key FROM derived_attachments WHERE id = $1 AND email_id = $2", [c.req.param("did"), id])) as
-      | { filename: string; content_type: string; object_key: string } | undefined;
+    const row = await derivedAttachmentFile(dbx(ctx), c.req.param("did"), id);
     if (!row) return apiError(404, "not_found", "file not found");
     const bytes = await ctx.store.get(row.object_key);
     return new Response(new Uint8Array(bytes), { headers: { "content-type": row.content_type, "content-disposition": 'attachment; filename="' + row.filename.replace(/"/g, "") + '"' } });

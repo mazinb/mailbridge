@@ -6,6 +6,13 @@ import { join } from "node:path";
 import type { Ctx } from "../context.js";
 import type { EventRecord } from "../events/bus.js";
 import { dbx } from "../store/repos/dbx.js";
+import {
+  derivedAttachmentIdFor,
+  enabledRulesForOwner,
+  insertDerivedAttachment,
+  insertRuleRun,
+  ruleRunStatusesForEmail,
+} from "../store/repos/rules.js";
 import { addEmailTag } from "../store/repos/tags.js";
 import { buildMime } from "../send/mime.js";
 import { ensureRulesSchema } from "./rules-schema.js";
@@ -22,8 +29,15 @@ interface Att { id: string; filename: string; content_type: string; object_key: 
 const isPdf = (a: Att) => a.content_type === "application/pdf" || /\.pdf$/i.test(a.filename);
 
 async function logRun(ctx: Ctx, rule: Rule, emailId: string | null, action: string, o: Outcome) {
-  await dbx(ctx).query("INSERT INTO rule_runs (rule_id, user_id, email_id, action, status, detail, ts) VALUES ($1,$2,$3,$4,$5,$6,$7)",
-    [rule.id, rule.user_id, emailId, action, o.status, o.detail.slice(0, 500), new Date().toISOString()]);
+  await insertRuleRun(dbx(ctx), {
+    rule_id: rule.id,
+    user_id: rule.user_id,
+    email_id: emailId,
+    action,
+    status: o.status,
+    detail: o.detail.slice(0, 500),
+    ts: new Date().toISOString(),
+  });
 }
 
 function matches(rule: Rule, msg: Msg, atts: Att[]): boolean {
@@ -62,7 +76,7 @@ async function unlockPdfs(ctx: Ctx, rule: Rule, msg: Msg, atts: Att[], secretId:
   for (const a of pdfs) {
     const bytes = await ctx.store.get(a.object_key);
     if (!bytes.includes(Buffer.from("/Encrypt"))) { notes.push(a.filename + ": not encrypted"); continue; }
-    const already = await dbx(ctx).one("SELECT id FROM derived_attachments WHERE source_attachment_id = $1 AND rule_id = $2", [a.id, rule.id]);
+    const already = await derivedAttachmentIdFor(dbx(ctx), a.id, rule.id);
     if (already) { notes.push(a.filename + ": already unlocked"); continue; }
     try {
       const out = await qpdfDecrypt(bytes, pw);
@@ -70,10 +84,19 @@ async function unlockPdfs(ctx: Ctx, rule: Rule, msg: Msg, atts: Att[], secretId:
       const key = "derived/" + msg.id + "/" + id + ".pdf";
       await ctx.store.put(key, out, "application/pdf");
       const filename = a.filename.replace(/\.pdf$/i, "") + "-unlocked.pdf";
-      await dbx(ctx).query(
-        "INSERT INTO derived_attachments (id, email_id, source_attachment_id, rule_id, filename, content_type, size, sha256, object_key, kind, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
-        [id, msg.id, a.id, rule.id, filename, "application/pdf", out.length, createHash("sha256").update(out).digest("hex"), key, "pdf_unlocked", new Date().toISOString()],
-      );
+      await insertDerivedAttachment(dbx(ctx), {
+        id,
+        email_id: msg.id,
+        source_attachment_id: a.id,
+        rule_id: rule.id,
+        filename,
+        content_type: "application/pdf",
+        size: out.length,
+        sha256: createHash("sha256").update(out).digest("hex"),
+        object_key: key,
+        kind: "pdf_unlocked",
+        created_at: new Date().toISOString(),
+      });
       notes.push(a.filename + ": unlocked");
     } catch (e) {
       failed = true;
@@ -120,12 +143,12 @@ export async function runRulesForEmail(ctx: Ctx, emailId: string): Promise<numbe
   const owners = [...new Set(links.map((l) => l.user_id))];
   for (const owner of owners) {
     const mbIds = links.filter((l) => l.user_id === owner).map((l) => l.mailbox_id);
-    const rows = await db.query("SELECT * FROM rules WHERE user_id = $1 AND enabled = 1 AND deleted_at IS NULL ORDER BY priority ASC, created_at ASC", [owner]);
-    for (const r of rows) {
+    const rules = await enabledRulesForOwner(db, owner);
+    for (const row of rules) {
       const rule: Rule = {
-        id: String(r.id), user_id: String(r.user_id), mailbox_id: (r.mailbox_id as string | null) ?? null, name: String(r.name), enabled: true,
-        priority: Number(r.priority), trigger: String(r.trigger),
-        match: JSON.parse(String(r.match_json ?? "{}")), actions: JSON.parse(String(r.actions_json ?? "[]")), created_at: "", updated_at: "",
+        id: row.id, user_id: row.user_id, mailbox_id: row.mailbox_id, name: row.name, enabled: row.enabled,
+        priority: row.priority, trigger: row.trigger,
+        match: row.match as Rule["match"], actions: row.actions as unknown as Rule["actions"], created_at: row.created_at, updated_at: row.updated_at,
       };
       if (rule.mailbox_id && !mbIds.includes(rule.mailbox_id)) continue;
       if (!matches(rule, msg, atts)) continue;
@@ -137,22 +160,23 @@ export async function runRulesForEmail(ctx: Ctx, emailId: string): Promise<numbe
       }
     }
   }
-  recomputeWithRules(ctx, emailId);
+  await recomputeWithRules(ctx, emailId);
   return ran;
 }
 
-/** Fold rule_runs into inbound.processing_status (sync sqlite path, same as existing processing.ts). */
-export function recomputeWithRules(ctx: Ctx, emailId: string): void {
-  const runs = ctx.db.prepare("SELECT status, detail FROM rule_runs WHERE email_id = ?").all(emailId) as { status: string; detail: string | null }[];
+/** Fold rule_runs into inbound.processing_status (same fold as processing.ts's recompute). */
+export async function recomputeWithRules(ctx: Ctx, emailId: string): Promise<void> {
+  const db = dbx(ctx);
+  const runs = await ruleRunStatusesForEmail(db, emailId);
   if (runs.length === 0) return;
-  const cur = ctx.db.prepare("SELECT processing_status FROM inbound WHERE id = ?").get(emailId) as { processing_status: string | null } | undefined;
+    const cur = (await db.one("SELECT processing_status FROM inbound WHERE id = $1", [emailId])) as { processing_status: string | null } | undefined;
   if (!cur || cur.processing_status === "skipped") return;
   const failed = runs.find((r) => r.status === "error");
   if (failed || cur.processing_status === "error") {
-    if (failed) ctx.db.prepare("UPDATE inbound SET processing_status='error', processing_error=COALESCE(processing_error, ?) WHERE id=?").run(failed.detail, emailId);
+    if (failed) await db.query("UPDATE inbound SET processing_status='error', processing_error=COALESCE(processing_error, $1) WHERE id=$2", [failed.detail, emailId]);
     return;
   }
-  ctx.db.prepare("UPDATE inbound SET processing_status='processed', processed_at=COALESCE(processed_at, ?) WHERE id=?").run(new Date().toISOString(), emailId);
+  await db.query("UPDATE inbound SET processing_status='processed', processed_at=COALESCE(processed_at, $1) WHERE id=$2", [new Date().toISOString(), emailId]);
 }
 
 let started = new WeakSet<object>();

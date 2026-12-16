@@ -2,6 +2,7 @@ import type { Ctx } from "../context.js";
 import { nowIso } from "../db.js";
 import { dbx } from "../store/repos/dbx.js";
 import { deliveryStatesForEmail } from "../store/repos/deliveries.js";
+import { ruleRunStatusesForEmail } from "../store/repos/rules.js";
 import { workflowRunsForEmail } from "../store/repos/runs.js";
 
 export type ProcessingStatus = "pending" | "processed" | "error" | "unprocessed" | "skipped";
@@ -36,10 +37,7 @@ export async function recomputeProcessing(ctx: Ctx, emailId: string): Promise<vo
   // Per-user rule runs (T12). Table may not exist yet on a fresh DB.
   let ruleRuns: { status: string; detail: string | null }[] = [];
   try {
-    ruleRuns = (await db.query("SELECT status, detail FROM rule_runs WHERE email_id = $1", [emailId])) as {
-      status: string;
-      detail: string | null;
-    }[];
+    ruleRuns = await ruleRunStatusesForEmail(db, emailId);
   } catch {
     ruleRuns = [];
   }

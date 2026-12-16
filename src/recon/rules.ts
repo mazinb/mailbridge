@@ -1,6 +1,15 @@
 import { randomBytes } from "node:crypto";
 import type { Ctx } from "../context.js";
 import { dbx } from "../store/repos/dbx.js";
+import {
+  getRuleById as getRuleRow,
+  insertRule,
+  listRules as listRuleRows,
+  mailboxOwnerId,
+  softDeleteRule,
+  updateRule as updateRuleRow,
+  type RuleRecord,
+} from "../store/repos/rules.js";
 import type { Principal } from "./principal.js";
 import { ensureRulesSchema } from "./rules-schema.js";
 import { secretOwnedBy } from "./secrets.js";
@@ -21,19 +30,13 @@ export class RuleError extends Error { constructor(public status: number, public
 const ACTION_TYPES = new Set(["pdf_unlock", "parse", "webhook", "forward", "label"]);
 const isAdmin = (p: Principal) => p.kind === "system" || p.isAdmin;
 
-function rowToRule(r: Record<string, unknown>): Rule {
-  const j = (v: unknown, d: unknown) => { try { return typeof v === "string" ? JSON.parse(v) : (v ?? d); } catch { return d; } };
-  return {
-    id: String(r.id), user_id: String(r.user_id), mailbox_id: (r.mailbox_id as string | null) ?? null, name: String(r.name),
-    enabled: Boolean(Number(r.enabled)), priority: Number(r.priority), trigger: String(r.trigger),
-    match: j(r.match_json, {}) as RuleMatch, actions: j(r.actions_json, []) as RuleAction[],
-    created_at: String(r.created_at), updated_at: String(r.updated_at),
-  };
+/** Domain view of a repo row: match/actions typed, everything else identical. */
+function rowToRule(r: RuleRecord): Rule {
+  return { ...r, match: r.match as RuleMatch, actions: r.actions as unknown as RuleAction[] };
 }
 
 async function mailboxOwner(ctx: Ctx, mailboxId: string): Promise<string | undefined> {
-  const r = await dbx(ctx).one("SELECT user_id FROM mailboxes WHERE id = $1 AND released_at IS NULL", [mailboxId]);
-  return r ? String(r.user_id) : undefined;
+  return mailboxOwnerId(dbx(ctx), mailboxId);
 }
 
 export async function validateRuleInput(ctx: Ctx, ownerId: string, body: Record<string, unknown>, partial = false): Promise<{
@@ -101,20 +104,16 @@ export async function validateRuleInput(ctx: Ctx, ownerId: string, body: Record<
 
 export async function listRules(ctx: Ctx, p: Principal, mailboxId?: string): Promise<Rule[]> {
   await ensureRulesSchema(ctx);
-  const where: string[] = ["deleted_at IS NULL"];
-  const params: unknown[] = [];
-  if (!(isAdmin(p) && p.kind === "system") && !(isAdmin(p) && !mailboxId)) {
-    // non-admin: own rules only
-  }
-  if (!isAdmin(p)) { params.push(p.userId ?? ""); where.push("user_id = $" + params.length); }
-  if (mailboxId) { params.push(mailboxId); where.push("(mailbox_id = $" + params.length + " OR mailbox_id IS NULL)"); }
-  const rows = await dbx(ctx).query("SELECT * FROM rules WHERE " + where.join(" AND ") + " ORDER BY priority ASC, created_at ASC", params);
+  // non-admin principals are scoped to their own rules; admins see all (or, with
+  // a mailbox filter, that mailbox's rules plus unbound ones).
+  const userId = !isAdmin(p) ? (p.userId ?? "") : undefined;
+  const rows = await listRuleRows(dbx(ctx), { user_id: userId, mailbox_id: mailboxId });
   return rows.map(rowToRule);
 }
 
 export async function getRule(ctx: Ctx, p: Principal, id: string): Promise<Rule | undefined> {
   await ensureRulesSchema(ctx);
-  const r = await dbx(ctx).one("SELECT * FROM rules WHERE id = $1 AND deleted_at IS NULL", [id]);
+  const r = await getRuleRow(dbx(ctx), id);
   if (!r) return undefined;
   const rule = rowToRule(r);
   if (!isAdmin(p) && rule.user_id !== p.userId) return undefined;
@@ -127,10 +126,19 @@ export async function createRule(ctx: Ctx, p: Principal, body: Record<string, un
   const v = await validateRuleInput(ctx, p.userId, body);
   const id = "rul_" + randomBytes(8).toString("hex");
   const now = new Date().toISOString();
-  await dbx(ctx).query(
-    "INSERT INTO rules (id, user_id, mailbox_id, name, enabled, priority, trigger, match_json, actions_json, created_at, updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
-    [id, p.userId, v.mailbox_id ?? null, v.name, v.enabled === false ? 0 : 1, v.priority ?? 100, "email.received", JSON.stringify(v.match ?? {}), JSON.stringify(v.actions ?? []), now, now],
-  );
+  await insertRule(dbx(ctx), {
+    id,
+    user_id: p.userId,
+    mailbox_id: v.mailbox_id ?? null,
+    name: v.name!,
+    enabled: v.enabled !== false,
+    priority: v.priority ?? 100,
+    trigger: "email.received",
+    match: (v.match ?? {}) as Record<string, unknown>,
+    actions: (v.actions ?? []) as unknown as Record<string, unknown>[],
+    created_at: now,
+    updated_at: now,
+  });
   return (await getRule(ctx, p, id))!;
 }
 
@@ -138,18 +146,21 @@ export async function updateRule(ctx: Ctx, p: Principal, id: string, body: Recor
   const cur = await getRule(ctx, p, id);
   if (!cur) return undefined;
   const v = await validateRuleInput(ctx, cur.user_id, body, true);
-  const now = new Date().toISOString();
-  await dbx(ctx).query(
-    "UPDATE rules SET name=$1, mailbox_id=$2, enabled=$3, priority=$4, match_json=$5, actions_json=$6, updated_at=$7 WHERE id=$8",
-    [v.name ?? cur.name, v.mailbox_id === undefined ? cur.mailbox_id : v.mailbox_id, (v.enabled ?? cur.enabled) ? 1 : 0, v.priority ?? cur.priority,
-      JSON.stringify(v.match ?? cur.match), JSON.stringify(v.actions ?? cur.actions), now, id],
-  );
+  await updateRuleRow(dbx(ctx), id, {
+    name: v.name ?? cur.name,
+    mailbox_id: v.mailbox_id === undefined ? cur.mailbox_id : v.mailbox_id,
+    enabled: v.enabled ?? cur.enabled,
+    priority: v.priority ?? cur.priority,
+    match: (v.match ?? cur.match) as Record<string, unknown>,
+    actions: (v.actions ?? cur.actions) as unknown as Record<string, unknown>[],
+    updated_at: new Date().toISOString(),
+  });
   return getRule(ctx, p, id);
 }
 
 export async function deleteRule(ctx: Ctx, p: Principal, id: string): Promise<boolean> {
   const cur = await getRule(ctx, p, id);
   if (!cur) return false;
-  await dbx(ctx).query("UPDATE rules SET deleted_at = $1, enabled = 0 WHERE id = $2", [new Date().toISOString(), id]);
+  await softDeleteRule(dbx(ctx), id, new Date().toISOString());
   return true;
 }

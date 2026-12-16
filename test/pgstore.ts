@@ -17,9 +17,10 @@ export interface PgStore {
 
 /** Every table the inbound/ingest store path touches, plus users for the recon legs
  *  (pg legs mirror the sqlite auth store — see copyAccounts — so users must reset too);
- *  truncated for a fresh slate per file. users CASCADE clears its dependents; events
- *  CASCADE clears workflow_runs (which references it). */
-const STORE_TABLES = "inbound, attachments, deliveries, events, email_tags, message_mailboxes, mailboxes, users";
+ *  and the T12 workflow-rules tables (recon P6b). Truncated for a fresh slate per file.
+ *  users CASCADE clears its dependents; events CASCADE clears workflow_runs (which
+ *  references it). */
+const STORE_TABLES = "inbound, attachments, deliveries, events, email_tags, message_mailboxes, mailboxes, users, rules, secrets, rule_runs, derived_attachments";
 
 /**
  * Handle for a pg leg: ensures the schema is migrated and the store tables are

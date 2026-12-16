@@ -4,6 +4,7 @@ import { getCookie } from "hono/cookie";
 import type { Ctx } from "../../context.js";
 import { SESSION_COOKIE, principalFromCookie, type Principal } from "../principal.js";
 import { dbx } from "../../store/repos/dbx.js";
+import { listRuleRuns } from "../../store/repos/rules.js";
 import { createRule, deleteRule, getRule, listRules, RuleError, updateRule, type Rule } from "../rules.js";
 import { createSecret, deleteSecret, listSecrets, secretsKey } from "../secrets.js";
 import { ensureRulesSchema } from "../rules-schema.js";
@@ -159,9 +160,7 @@ export function workflowUiRoutes(ctx: Ctx): Hono {
     if (!g) return c.redirect("/login", 302);
     await ensureRulesSchema(ctx);
     const admin = isAdmin(g.p);
-    const rows = (await dbx(ctx).query(
-      "SELECT rr.id, r.name AS rule_name, rr.email_id, m.subject, rr.action, rr.status, rr.detail, rr.ts, u.email AS owner FROM rule_runs rr LEFT JOIN rules r ON r.id = rr.rule_id LEFT JOIN inbound m ON m.id = rr.email_id LEFT JOIN users u ON u.id = rr.user_id" +
-      (admin ? "" : " WHERE rr.user_id = $1") + " ORDER BY rr.id DESC LIMIT 200", admin ? [] : [g.p.userId ?? ""])) as Record<string, unknown>[];
+    const rows = (await listRuleRuns(dbx(ctx), { user_id: admin ? undefined : g.p.userId ?? "", limit: 200, owner: true })) as unknown as Record<string, unknown>[];
     const trs = rows.map((r) => "<tr><td class=\"muted\">" + esc(fmtFull(String(r.ts))) + "</td><td>" + esc(r.rule_name ?? r.rule_id) + (admin && r.owner ? '<div class="muted">' + esc(r.owner) + "</div>" : "") + "</td><td>" +
       (r.email_id ? '<a href="/messages/' + esc(r.email_id) + '">' + esc(r.subject || "(no subject)") + "</a>" : "") + "</td><td>" + esc(ACTION_LABEL[String(r.action)] ?? r.action) + '</td><td><span class="pill ' + esc(r.status) + '">' + esc(r.status) + "</span></td><td class=\"muted\">" + esc(r.detail) + "</td></tr>").join("");
     const main = STYLE + '<main class="wrap"><p><a href="/workflows">← Workflows</a></p><h1>Run history</h1><section class="card">' +

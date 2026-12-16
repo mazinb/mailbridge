@@ -1,6 +1,7 @@
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
 import type { Ctx } from "../context.js";
 import { dbx } from "../store/repos/dbx.js";
+import { insertSecret, listSecrets as listSecretRows, secretCipher, secretExists, softDeleteSecret } from "../store/repos/rules.js";
 import { ensureRulesSchema } from "./rules-schema.js";
 
 /** Per-user secrets (PDF passwords). AES-256-GCM with MAILBRIDGE_SECRETS_KEY (32 bytes, base64 or hex). Values are write-only. */
@@ -34,23 +35,18 @@ export async function createSecret(ctx: Ctx, userId: string, name: string, value
   const e = enc(key, value);
   const id = "sec_" + randomBytes(8).toString("hex");
   const created_at = new Date().toISOString();
-  await dbx(ctx).query("INSERT INTO secrets (id, user_id, name, kind, ciphertext, iv, tag, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)", [id, userId, name, kind, e.ciphertext, e.iv, e.tag, created_at]);
+  await insertSecret(dbx(ctx), { id, user_id: userId, name, kind, ...e, created_at });
   return { id, name, kind, created_at };
 }
 
 export async function listSecrets(ctx: Ctx, userId: string | null): Promise<(SecretMeta & { user_id: string })[]> {
   await ensureRulesSchema(ctx);
-  const sql = "SELECT id, user_id, name, kind, created_at FROM secrets WHERE deleted_at IS NULL" + (userId ? " AND user_id = $1" : "") + " ORDER BY created_at DESC";
-  return (await dbx(ctx).query(sql, userId ? [userId] : [])) as unknown as (SecretMeta & { user_id: string })[];
+  return (await listSecretRows(dbx(ctx), userId)) as unknown as (SecretMeta & { user_id: string })[];
 }
 
 export async function deleteSecret(ctx: Ctx, userId: string | null, id: string): Promise<boolean> {
   await ensureRulesSchema(ctx);
-  const now = new Date().toISOString();
-  const rows = userId
-    ? await dbx(ctx).query("UPDATE secrets SET deleted_at = $1 WHERE id = $2 AND user_id = $3 AND deleted_at IS NULL RETURNING id", [now, id, userId])
-    : await dbx(ctx).query("UPDATE secrets SET deleted_at = $1 WHERE id = $2 AND deleted_at IS NULL RETURNING id", [now, id]);
-  return rows.length > 0;
+  return softDeleteSecret(dbx(ctx), id, new Date().toISOString(), userId);
 }
 
 /** Engine only: decrypt a secret owned by userId. Never exposed via API. */
@@ -58,9 +54,7 @@ export async function readSecretValue(ctx: Ctx, userId: string, id: string): Pro
   const key = secretsKey(ctx);
   if (!key) return undefined;
   await ensureRulesSchema(ctx);
-  const row = (await dbx(ctx).one("SELECT ciphertext, iv, tag FROM secrets WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL", [id, userId])) as
-    | { ciphertext: string; iv: string; tag: string }
-    | undefined;
+  const row = await secretCipher(dbx(ctx), id, userId);
   if (!row) return undefined;
   try {
     return dec(key, row);
@@ -71,5 +65,5 @@ export async function readSecretValue(ctx: Ctx, userId: string, id: string): Pro
 
 export async function secretOwnedBy(ctx: Ctx, userId: string, id: string): Promise<boolean> {
   await ensureRulesSchema(ctx);
-  return !!(await dbx(ctx).one("SELECT 1 AS x FROM secrets WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL", [id, userId]));
+  return secretExists(dbx(ctx), id, userId);
 }
