@@ -10,6 +10,7 @@ import { ingestRoutes } from "./ingest/routes.js";
 import { reconAuthRoutes } from "./recon/auth.js";
 import { apiKeysRoutes } from "./recon/apikeys.js";
 import { mailboxesRoutes } from "./recon/mailboxes.js";
+import { statsRoutes } from "./recon/stats.js";
 import { uiRoutes } from "./ui/ui.js";
 import { workflowRoutes } from "./api/workflows.js";
 
@@ -32,6 +33,7 @@ export function createApp(ctx: Ctx): Hono {
   app.route("/", reconAuthRoutes(ctx));
   app.route("/", apiKeysRoutes(ctx));
   app.route("/", mailboxesRoutes(ctx));
+  app.route("/", statsRoutes(ctx));
   app.route("/", uiRoutes(ctx));
   app.onError((err, c) => {
     ctx.log("unhandled error", { error: err.message });
