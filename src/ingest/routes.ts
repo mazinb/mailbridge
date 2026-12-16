@@ -4,6 +4,9 @@ import { bodyLimit } from "hono/body-limit";
 import { apiError } from "../auth.js";
 import type { Ctx } from "../context.js";
 import { processRawObject, type ProcessResult } from "../inbound/process.js";
+import { dbx } from "../store/repos/dbx.js";
+import { deliveryTargets } from "../store/repos/deliveries.js";
+import { findInboundByS3Key } from "../store/repos/inbound.js";
 import { sha256Hex, verifyIngestSignature, withinClockSkew } from "./sign.js";
 
 /**
@@ -63,9 +66,10 @@ export function ingestRoutes(ctx: Ctx): Hono {
       // this equals the (Message-Id, sha256(body)) pair; the store key doubles as the dedupe
       // key via the UNIQUE constraint on inbound.s3_key.
       const key = `raw/ingest/${bodySha}`;
-      const stored = ctx.db.prepare("SELECT id, status FROM inbound WHERE s3_key = ?").get(key) as { id: string; status: string } | undefined;
+      const db = dbx(ctx);
+      const stored = await findInboundByS3Key(db, key);
       if (stored) {
-        const deliveries = (ctx.db.prepare("SELECT target FROM deliveries WHERE email_id = ?").all(stored.id) as { target: string }[]).map((r) => r.target);
+        const deliveries = await deliveryTargets(db, stored.id);
         return c.json({ email_id: stored.id, status: stored.status, deliveries, idempotent: true });
       }
 

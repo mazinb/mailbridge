@@ -4,7 +4,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parse as parseYaml } from "yaml";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, beforeAll, afterAll } from "vitest";
 import { createApp } from "../src/app.js";
 import { EventBus } from "../src/events/bus.js";
 import { parseConfig } from "../src/config.js";
@@ -13,10 +13,12 @@ import { openDb } from "../src/db.js";
 import { injectRawMessage } from "../src/dev/inject.js";
 import { LocalStore } from "../src/inbound/store.js";
 import { LogSender } from "../src/send/log.js";
+import { PG_URL, pgStore, type PgStore } from "./pgstore.js";
+import type { Db } from "../src/store/db/types.js";
 
 const ADMIN_KEY = "mb_dev_admin";
 
-function makeCtx() {
+function makeCtx(dbx?: Db) {
   const cfg = parseConfig(
     `
 server: { base_url: "http://mb.test" }
@@ -35,6 +37,7 @@ routes:
   const ctx: Ctx = {
     cfg,
     db: openDb(":memory:"),
+    dbx,
     store: new LocalStore(dir, "http://mb.test", "file-secret"),
     sender: new LogSender(),
     bus: new EventBus(),
@@ -112,6 +115,30 @@ describe("POST /dev/inbound", () => {
     expect(body.status).toBe("routed");
     const msg = ctx.db.prepare("SELECT subject FROM inbound WHERE id = ?").get(body.id) as { subject: string };
     expect(msg.subject).toBe("Plain text hello");
+  });
+});
+
+// Same injector against the postgres adapter (recon P3): the ingest pipeline the
+// /dev/inbound route rides must write the identical rows through the repos.
+describe("dev injector on postgres (TEST_DATABASE_URL)", () => {
+  let pg: PgStore | null = null;
+  beforeAll(async () => {
+    pg = await pgStore();
+  });
+  afterAll(async () => {
+    await pg?.db.close();
+  });
+
+  it.skipIf(!PG_URL)("injects the plain fixture into the pg store via the repos", async () => {
+    const db = pg!.db;
+    const { ctx } = makeCtx(db);
+    const res = await injectRawMessage(ctx, readFileSync(new URL("./fixtures/plain.eml", import.meta.url)));
+    expect(res.status).toBe("routed");
+
+    const row = await db.one("SELECT subject FROM inbound WHERE id = $1", [res.emailId]);
+    expect(row!.subject).toBe("Plain text hello");
+    const delivery = await db.one("SELECT target, status FROM deliveries WHERE email_id = $1", [res.emailId]);
+    expect(delivery).toEqual({ target: "sink", status: "pending" });
   });
 });
 

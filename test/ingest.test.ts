@@ -1,8 +1,9 @@
+import { readFileSync } from "node:fs";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHmac } from "node:crypto";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, beforeAll, afterAll } from "vitest";
 import { createApp } from "../src/app.js";
 import { parseConfig } from "../src/config.js";
 import type { Ctx } from "../src/context.js";
@@ -12,10 +13,12 @@ import { EventBus } from "../src/events/bus.js";
 import { LocalStore } from "../src/inbound/store.js";
 import { LogSender } from "../src/send/log.js";
 import { buildMime } from "../src/send/mime.js";
+import { PG_URL, pgStore, type PgStore } from "./pgstore.js";
+import type { Db } from "../src/store/db/types.js";
 
 const SECRET = "ingest-secret-for-tests";
 
-function makeCtx(env: NodeJS.ProcessEnv = { INGEST_SECRET: SECRET, HOOK_SECRET: "whsec_x" }) {
+function makeCtx(env: NodeJS.ProcessEnv = { INGEST_SECRET: SECRET, HOOK_SECRET: "whsec_x" }, dbx?: Db) {
   const cfg = parseConfig(
     `
 server: { base_url: "http://mb.test" }
@@ -30,7 +33,7 @@ routes:
     env,
   );
   const dir = mkdtempSync(join(tmpdir(), "mb-ingest-"));
-  const ctx: Ctx = { cfg, db: openDb(":memory:"), store: new LocalStore(dir, "http://mb.test", "file-secret"), sender: new LogSender(), bus: new EventBus(), env, fetch: fetch, log: () => {} };
+  const ctx: Ctx = { cfg, db: openDb(":memory:"), dbx, store: new LocalStore(dir, "http://mb.test", "file-secret"), sender: new LogSender(), bus: new EventBus(), env, fetch: fetch, log: () => {} };
   return { ctx };
 }
 
@@ -178,5 +181,45 @@ describe("POST /ingest/raw", () => {
     ctx.cfg.inbound.sources = [];
     const app = createApp(ctx);
     expect((await app.request("/ingest/raw", { method: "POST", body: "x" })).status).toBe(404);
+  });
+});
+
+// Same route against the postgres adapter (recon P3): the dedupe lookup and the
+// idempotent replay read the pg rows through the repos.
+describe("POST /ingest/raw on postgres (TEST_DATABASE_URL)", () => {
+  let pg: PgStore | null = null;
+  beforeAll(async () => {
+    pg = await pgStore();
+  });
+  afterAll(async () => {
+    await pg?.db.close();
+  });
+
+  it.skipIf(!PG_URL)("stores via the repos, dedupes on the pg row and replays idempotently", async () => {
+    const db = pg!.db;
+    const { ctx } = makeCtx(undefined, db);
+    const app = createApp(ctx);
+    const raw = await smallEml();
+
+    const ok = await signedPost(app, raw);
+    expect(ok.status).toBe(200);
+    const first = (await ok.json()) as { email_id: string; status: string; deliveries: string[]; idempotent: boolean };
+    expect(first.status).toBe("routed");
+    expect(first.deliveries).toEqual(["zoro"]);
+    expect(first.idempotent).toBe(false);
+
+    const sha = sha256Hex(raw);
+    const row = await db.one("SELECT id, status FROM inbound WHERE s3_key = $1", [`raw/ingest/${sha}`]);
+    expect(row!.id).toBe(first.email_id);
+    expect(row!.status).toBe("routed");
+    const delivery = await db.one("SELECT target, status FROM deliveries WHERE email_id = $1", [first.email_id]);
+    expect(delivery).toEqual({ target: "zoro", status: "pending" });
+
+    const replay = await signedPost(app, raw);
+    expect(replay.status).toBe(200);
+    const again = (await replay.json()) as typeof first;
+    expect(again).toEqual({ ...first, idempotent: true });
+    const n = await db.one("SELECT count(*)::int AS n FROM inbound WHERE s3_key = $1", [`raw/ingest/${sha}`]);
+    expect(n!.n).toBe(1);
   });
 });

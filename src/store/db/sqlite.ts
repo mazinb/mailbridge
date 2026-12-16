@@ -45,7 +45,20 @@ function toQmarks(sql: string): string {
 
 type SqliteParam = null | number | bigint | string | Uint8Array;
 
-/** node:sqlite only accepts these bind types; callers pass the wider unknown[]. */
+/**
+ * node:sqlite only accepts the SqliteParam types; callers pass the wider JS value
+ * space the repos use (booleans for BOOLEAN/0-1 columns, objects/arrays for JSONB
+ * columns — the postgres adapter binds those natively). Normalize here so one
+ * repository SQL string runs on both adapters.
+ */
 function bindable(params: readonly unknown[]): SqliteParam[] {
-  return params as SqliteParam[];
+  return params.map((p): SqliteParam => {
+    if (typeof p === "boolean") return p ? 1 : 0;
+    if (p === null || p === undefined) return null;
+    if (typeof p === "object") {
+      if (p instanceof Uint8Array) return p;
+      return JSON.stringify(p);
+    }
+    return p as SqliteParam; // number | bigint | string
+  });
 }

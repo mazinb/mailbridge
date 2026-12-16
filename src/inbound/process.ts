@@ -5,6 +5,11 @@ import { nowIso, threadKeyFor } from "../db.js";
 import { acceptedRecipients, resolveTargets } from "../match.js";
 import { emitEvent } from "../events/store.js";
 import { recomputeProcessing } from "../recon/processing.js";
+import { dbx } from "../store/repos/dbx.js";
+import { insertAttachment } from "../store/repos/attachments.js";
+import { queueDelivery } from "../store/repos/deliveries.js";
+import { activeMailboxIds, findInboundByS3Key, insertInbound, linkMailbox } from "../store/repos/inbound.js";
+import type { Db } from "../store/db/types.js";
 
 /**
  * T06: link the message to every ACTIVE mailbox addressed by to/cc/envelope.
@@ -12,17 +17,10 @@ import { recomputeProcessing } from "../recon/processing.js";
  * (a new owner must not see the address's earlier mail); admins reach it via
  * `?scope=unclaimed`.
  */
-function linkMailboxes(ctx: Ctx, emailId: string, recipients: string[]): void {
-  if (recipients.length === 0) return;
-  const placeholders = recipients.map(() => "?").join(",");
-  const boxes = ctx.db
-    .prepare(`SELECT id FROM mailboxes WHERE released_at IS NULL AND address IN (${placeholders})`)
-    .all(...recipients) as { id: string }[];
-  if (boxes.length === 0) return;
-  const ins = ctx.db.prepare("INSERT OR IGNORE INTO message_mailboxes (email_id, mailbox_id) VALUES (?,?)");
-    for (const b of boxes) ins.run(emailId, b.id);
+async function linkMailboxes(db: Db, emailId: string, recipients: string[]): Promise<void> {
+  const boxes = await activeMailboxIds(db, recipients);
+  for (const id of boxes) await linkMailbox(db, emailId, id);
 }
-
 
 function addrList(a: ParsedMail["to"]): string[] {
   const arr = Array.isArray(a) ? a : a ? [a] : [];
@@ -55,9 +53,11 @@ export interface ProcessResult {
 /**
  * Turn one raw MIME object (SES S3 action) into: index row + extracted attachments + pending webhook deliveries.
  * Idempotent per S3 key. Callers delete the SQS message only after this resolves.
+ * All store writes go through the repositories on the async handle (ctx.dbx; recon P3).
  */
 export async function processRawObject(ctx: Ctx, key: string): Promise<ProcessResult> {
-  const existing = ctx.db.prepare("SELECT id FROM inbound WHERE s3_key = ?").get(key) as { id: string } | undefined;
+  const db = dbx(ctx);
+  const existing = await findInboundByS3Key(db, key);
   if (existing) return { emailId: existing.id, status: "duplicate", deliveries: [] };
 
   const raw = await ctx.store.get(key);
@@ -86,29 +86,45 @@ export async function processRawObject(ctx: Ctx, key: string): Promise<ProcessRe
   const text = truncate(parsed.text ?? "", ctx.cfg.inbound.text_max_bytes);
   const html = truncate(typeof parsed.html === "string" ? parsed.html : "", ctx.cfg.inbound.text_max_bytes);
   const now = nowIso();
-  ctx.db.prepare(
-    `INSERT INTO inbound (id, s3_key, message_id, from_addr, to_json, cc_json, received_for_json, subject, text, html, text_truncated, size, verdicts_json, status, created_at, received_at)
-     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-  ).run(
-    emailId, key, parsed.messageId ?? null, from, JSON.stringify(to), JSON.stringify(cc), JSON.stringify(rcptFor.length ? rcptFor : to),
-    parsed.subject ?? "", text.value, html.value, text.truncated || html.truncated ? 1 : 0, raw.length, JSON.stringify(verdicts), status, now,
-    (parsed.date ?? new Date()).toISOString(),
-  );
-  ctx.db.prepare("UPDATE inbound SET thread_key=? WHERE id=?").run(threadKeyFor(parsed.subject), emailId);
-  linkMailboxes(ctx, emailId, recipients);
+  await insertInbound(db, {
+    id: emailId,
+    s3_key: key,
+    message_id: parsed.messageId ?? null,
+    from_addr: from,
+    to,
+    cc,
+    received_for: rcptFor.length ? rcptFor : to,
+    subject: parsed.subject ?? "",
+    text: text.value,
+    html: html.value,
+    text_truncated: text.truncated || html.truncated,
+    size: raw.length,
+    verdicts,
+    status,
+    created_at: now,
+    received_at: (parsed.date ?? new Date()).toISOString(),
+    thread_key: threadKeyFor(parsed.subject),
+  });
+  await linkMailboxes(db, emailId, recipients);
 
   for (const [i, a] of parsed.attachments.entries()) {
     const id = "att_" + randomUUID().replace(/-/g, "");
     const objectKey = `${ctx.cfg.aws.attachment_prefix}${emailId}/${id}`;
     await ctx.store.put(objectKey, a.content, a.contentType);
-    ctx.db.prepare(
-      "INSERT INTO attachments (id, email_id, filename, content_type, disposition, content_id, size, sha256, object_key) VALUES (?,?,?,?,?,?,?,?,?)",
-    ).run(id, emailId, a.filename ?? `attachment-${i + 1}`, a.contentType, a.contentDisposition ?? null, a.contentId ?? null, a.size, createHash("sha256").update(a.content).digest("hex"), objectKey);
+    await insertAttachment(db, {
+      id,
+      email_id: emailId,
+      filename: a.filename ?? `attachment-${i + 1}`,
+      content_type: a.contentType,
+      disposition: a.contentDisposition ?? null,
+      content_id: a.contentId ?? null,
+      size: a.size,
+      sha256: createHash("sha256").update(a.content).digest("hex"),
+      object_key: objectKey,
+    });
   }
 
-  for (const t of targets) {
-    ctx.db.prepare("INSERT OR IGNORE INTO deliveries (email_id, target, next_attempt_at, created_at, updated_at) VALUES (?,?,?,?,?)").run(emailId, t, Date.now(), now, now);
-  }
+  for (const t of targets) await queueDelivery(db, emailId, t, Date.now(), now);
   ctx.log("inbound processed", { emailId, status, targets, attachments: parsed.attachments.length, to: recipients.length });
 
   const attMeta = parsed.attachments.map((a) => ({ filename: a.filename ?? null, content_type: a.contentType, size: a.size }));

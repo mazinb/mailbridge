@@ -11,8 +11,9 @@ export interface Ctx {
   db: Db;
   /**
    * Async data-layer handle (recon P1): postgres when DATABASE_URL is set, else a
-   * sqlite adapter over `db`. Nothing reads it before the P3+ repository tickets;
-   * optional so test contexts and the cutover stay independent.
+   * sqlite adapter over `db`. Repositories (src/store/repos, recon P3+) read it;
+   * repo calls fall back to a sqlite adapter over `db` when it is unset, so legacy
+   * test contexts keep working unchanged.
    */
   dbx?: AsyncDb;
   store: ObjectStore;

@@ -2,7 +2,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, beforeAll, afterAll } from "vitest";
 import { createApp } from "../src/app.js";
 import { parseConfig } from "../src/config.js";
 import type { Ctx } from "../src/context.js";
@@ -14,10 +14,12 @@ import { LocalStore } from "../src/inbound/store.js";
 import { LogSender } from "../src/send/log.js";
 import { buildMime } from "../src/send/mime.js";
 import { verifySvix } from "../src/svix.js";
+import { PG_URL, pgStore, type PgStore } from "./pgstore.js";
+import type { Db } from "../src/store/db/types.js";
 
 const SECRET = "whsec_" + Buffer.from("0123456789abcdef0123456789abcdef").toString("base64");
 
-function makeCtx(fetchImpl: typeof fetch) {
+function makeCtx(fetchImpl: typeof fetch, dbx?: Db) {
   const cfg = parseConfig(`
 server: { base_url: "http://mb.test" }
 send: { provider: log, allowed_from_domains: ["example.com"] }
@@ -32,7 +34,7 @@ routes:
   const dir = mkdtempSync(join(tmpdir(), "mb-"));
   const store = new LocalStore(dir, "http://mb.test", "file-secret");
   const sender = new LogSender();
-  const ctx: Ctx = { cfg, db: openDb(":memory:"), store, sender, bus: new EventBus(), env: { APP_KEY: "mb_test", HOOK_SECRET: SECRET }, fetch: fetchImpl, log: () => {} };
+  const ctx: Ctx = { cfg, db: openDb(":memory:"), dbx, store, sender, bus: new EventBus(), env: { APP_KEY: "mb_test", HOOK_SECRET: SECRET }, fetch: fetchImpl, log: () => {} };
   return { ctx, store, sender };
 }
 
@@ -103,5 +105,47 @@ describe("inbound pipeline", () => {
     const { ctx, store } = makeCtx(fetch);
     await store.put("raw/other", await buildMime({ from: "a@b.test", to: "x@elsewhere.test", subject: "s", text: "t" }), "message/rfc822");
     expect((await processRawObject(ctx, "raw/other")).status).toBe("ignored");
+  });
+});
+
+// Same pipeline against the postgres adapter (recon P3): the repo SQL must be
+// dialect-neutral. Runs only with TEST_DATABASE_URL set (mailbridge_test).
+describe("inbound pipeline on postgres (TEST_DATABASE_URL)", () => {
+  let pg: PgStore | null = null;
+  beforeAll(async () => {
+    pg = await pgStore();
+  });
+  afterAll(async () => {
+    await pg?.db.close();
+  });
+
+  it.skipIf(!PG_URL)("stores, queues a delivery and reports duplicates through the repos", async () => {
+    const db = pg!.db;
+    const { ctx, store } = makeCtx(fetch, db);
+    const raw = await buildMime({ from: "Mazin <mazin@gmail.test>", to: "alice@example.com", subject: "P3 pg pipeline probe", text: "hello pg" });
+    await store.put("raw/pg-p3", raw, "message/rfc822");
+
+    const res = await processRawObject(ctx, "raw/pg-p3");
+    expect(res.status).toBe("routed");
+    expect(res.deliveries).toEqual(["zoro"]);
+    expect((await processRawObject(ctx, "raw/pg-p3")).status).toBe("duplicate");
+
+    const row = await db.one("SELECT subject, status, text_truncated, size FROM inbound WHERE s3_key = $1", ["raw/pg-p3"]);
+    expect(row!.subject).toBe("P3 pg pipeline probe");
+    expect(row!.status).toBe("routed");
+    expect(row!.text_truncated).toBe(false);
+    expect(row!.size).toBe(Buffer.from(raw).length);
+
+    const delivery = await db.one("SELECT target, status FROM deliveries WHERE email_id = $1", [res.emailId]);
+    expect(delivery).toEqual({ target: "zoro", status: "pending" });
+  });
+
+  it.skipIf(!PG_URL)("ignores mail for unaccepted domains", async () => {
+    const db = pg!.db;
+    const { ctx, store } = makeCtx(fetch, db);
+    await store.put("raw/pg-other", await buildMime({ from: "a@b.test", to: "x@elsewhere.test", subject: "s", text: "t" }), "message/rfc822");
+    expect((await processRawObject(ctx, "raw/pg-other")).status).toBe("ignored");
+    const row = await db.one("SELECT status FROM inbound WHERE s3_key = $1", ["raw/pg-other"]);
+    expect(row!.status).toBe("ignored");
   });
 });
