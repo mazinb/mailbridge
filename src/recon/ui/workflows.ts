@@ -30,7 +30,7 @@ async function myMailboxes(ctx: Ctx, p: Principal): Promise<MB[]> {
   return (await dbx(ctx).query("SELECT id, address, user_id FROM mailboxes WHERE user_id = $1 AND released_at IS NULL ORDER BY address", [p.userId ?? ""])) as unknown as MB[];
 }
 
-const STYLE = "<style>.wf-grid{display:grid;gap:1rem}.card{background:#fff;border:1px solid var(--line);border-radius:14px;padding:1rem 1.1rem}.card h2{font-size:1.02rem;margin:0 0 .6rem}.row{display:flex;gap:.6rem;align-items:center;flex-wrap:wrap}.muted{color:var(--muted)}.pill{display:inline-block;padding:.1rem .5rem;border-radius:99px;font-size:.76rem;background:var(--surface-2);border:1px solid var(--line)}.pill.ok{background:var(--ok-bg);color:var(--ok)}.pill.error{background:#fdecec;color:#b42318}.pill.stub{background:#fff6e0;color:#8a5a00}.wf-item{display:flex;justify-content:space-between;gap:.8rem;padding:.65rem 0;border-top:1px solid var(--line);align-items:center}.wf-item:first-child{border-top:0}.fld{display:grid;gap:.25rem;margin:.5rem 0}.fld input,.fld select{padding:.45rem .55rem;border:1px solid var(--line);border-radius:8px;font:inherit}.acts{display:grid;gap:.5rem}.act{display:grid;grid-template-columns:1.4rem 11rem 1fr;gap:.5rem;align-items:center;padding:.45rem;border:1px dashed var(--line);border-radius:10px}.tbl{width:100%;border-collapse:collapse;font-size:.9rem}.tbl td,.tbl th{padding:.45rem .4rem;border-top:1px solid var(--line);text-align:left;vertical-align:top}form.inline{display:inline}</style>";
+const STYLE = "<style>.wf-grid{display:grid;gap:1rem}.card{background:#fff;border:1px solid var(--line);border-radius:14px;padding:1rem 1.1rem}.card h2{font-size:1.02rem;margin:0 0 .6rem}.row{display:flex;gap:.6rem;align-items:center;flex-wrap:wrap}.muted{color:var(--muted)}.pill{display:inline-block;padding:.1rem .5rem;border-radius:99px;font-size:.76rem;background:var(--surface-2);border:1px solid var(--line)}.pill.ok{background:var(--ok-bg);color:var(--ok)}.pill.error{background:#fdecec;color:#b42318}.pill.stub{background:#fff6e0;color:#8a5a00}.wf-item{display:flex;justify-content:space-between;gap:.8rem;padding:.65rem 0;border-top:1px solid var(--line);align-items:center}.wf-item:first-child{border-top:0}.fld{display:grid;gap:.25rem;margin:.5rem 0}.fld input,.fld select{padding:.45rem .55rem;border:1px solid var(--line);border-radius:8px;font:inherit}.acts{display:grid;gap:.5rem}.act{display:grid;grid-template-columns:1.4rem minmax(15.5rem,max-content) minmax(0,1fr);gap:.5rem;align-items:center;padding:.45rem;border:1px dashed var(--line);border-radius:10px}.act select,.act input{padding:.45rem .55rem;border:1px solid var(--line);border-radius:8px;font:inherit;max-width:100%}.act .act-type{width:100%}.act .act-fields{display:flex;gap:.5rem;align-items:center;flex-wrap:wrap;min-width:0}.act .act-fields>*{flex:1 1 12rem;min-width:0}.act .act-fields [hidden]{display:none!important}.act .act-note{font-size:.84rem}@media (max-width:760px){.act{grid-template-columns:1.4rem minmax(0,1fr)}.act .act-fields{grid-column:2}}.tbl{width:100%;border-collapse:collapse;font-size:.9rem}.tbl td,.tbl th{padding:.45rem .4rem;border-top:1px solid var(--line);text-align:left;vertical-align:top}form.inline{display:inline}</style>";
 
 const ACTION_LABEL: Record<string, string> = { pdf_unlock: "Unlock PDF with stored password", parse: "Parse attachment (stub)", webhook: "Send to webhook", forward: "Forward to address", label: "Add label" };
 
@@ -92,11 +92,14 @@ export function workflowUiRoutes(ctx: Ctx): Hono {
       const a = acts[i] as Record<string, string> | undefined;
       const t = a?.type ?? "";
       const opt = (v: string) => '<option value="' + v + '"' + (t === v ? " selected" : "") + ">" + (v ? ACTION_LABEL[v] : "— none —") + "</option>";
-      return '<div class="act"><span class="muted">' + (i + 1) + '.</span><select name="a' + i + '_type">' + ["", "pdf_unlock", "parse", "webhook", "forward", "label"].map(opt).join("") + "</select>" +
-        '<div class="row"><select name="a' + i + '_secret" title="Stored PDF password">' + secOpts(a?.secret_id) + '</select>' +
-        '<input name="a' + i + '_url" placeholder="https://webhook.example/…" value="' + esc(a?.url ?? "") + '" size="22">' +
-        '<input name="a' + i + '_to" placeholder="forward to@…" value="' + esc(a?.to ?? "") + '" size="16">' +
-        '<input name="a' + i + '_tag" placeholder="label" value="' + esc(a?.tag ?? "") + '" size="10"></div></div>';
+      const show = (k: string) => (t === k ? "" : " hidden");
+      return '<div class="act"><span class="muted">' + (i + 1) + '.</span><select class="act-type" name="a' + i + '_type" aria-label="Action ' + (i + 1) + '">' + ["", "pdf_unlock", "parse", "webhook", "forward", "label"].map(opt).join("") + "</select>" +
+        '<div class="act-fields">' +
+        '<select name="a' + i + '_secret" data-for="pdf_unlock" aria-label="Stored PDF password" title="Stored PDF password"' + show("pdf_unlock") + ">" + secOpts(a?.secret_id) + "</select>" +
+        '<span class="muted act-note" data-for="parse"' + show("parse") + ">Parsing is a stub for now; nothing to configure.</span>" +
+        '<input name="a' + i + '_url" data-for="webhook" type="url" aria-label="Webhook URL" placeholder="https://webhook.example/…" value="' + esc(a?.url ?? "") + '"' + show("webhook") + ">" +
+        '<input name="a' + i + '_to" data-for="forward" type="email" aria-label="Forward to" placeholder="forward to@…" value="' + esc(a?.to ?? "") + '"' + show("forward") + ">" +
+        '<input name="a' + i + '_tag" data-for="label" aria-label="Label" placeholder="label" value="' + esc(a?.tag ?? "") + '"' + show("label") + '></div></div>';
     }).join("");
     const action = r ? "/workflows/" + esc(r.id) : "/workflows";
     return STYLE + '<main class="wrap"><p><a href="/workflows">← Workflows</a></p><h1>' + (r ? "Edit workflow" : "New workflow") + "</h1>" +
@@ -113,6 +116,7 @@ export function workflowUiRoutes(ctx: Ctx): Hono {
       '<label class="row"><input type="checkbox" name="has_pdf" value="1"' + (m.has_pdf ? " checked" : "") + "> Has PDF</label></div></section>" +
       '<section class="card"><h2>Actions <span class="muted" style="font-weight:400">(run top to bottom)</span></h2><div class="acts">' + rows + "</div>" +
       '<p class="muted" style="font-size:.84rem">Unlock PDF uses a password from <a href="/secrets">PDF passwords</a>. Parse attachment is a stub for now.</p></section>' +
+      '<script>(function(){function sync(sel){var row=sel.closest(".act");if(!row)return;row.querySelectorAll("[data-for]").forEach(function(el){el.hidden=el.getAttribute("data-for")!==sel.value;});}document.addEventListener("change",function(e){var t=e.target;if(t&&t.classList&&t.classList.contains("act-type"))sync(t);});document.querySelectorAll("select.act-type").forEach(sync);})();</script>' +
       '<div class="row"><button class="btn primary">' + (r ? "Save workflow" : "Create workflow") + '</button><a class="btn" href="/workflows">Cancel</a></div></form></main>';
   };
 
