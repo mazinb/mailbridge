@@ -14,6 +14,7 @@ import { messageExtrasRoutes } from "./recon/messages-extra.js";
 import { statsRoutes } from "./recon/stats.js";
 import { reconUiRoutes } from "./recon/ui/ui.js";
 import { mailboxesUiRoutes } from "./recon/ui/mailboxes.js";
+import { messagesUiRoutes } from "./recon/ui/messages.js";
 import { uiRoutes } from "./ui/ui.js";
 import { workflowRoutes } from "./api/workflows.js";
 
@@ -40,6 +41,7 @@ export function createApp(ctx: Ctx): Hono {
   app.route("/", statsRoutes(ctx));
   app.route("/", reconUiRoutes(ctx));
   app.route("/", mailboxesUiRoutes(ctx));
+  app.route("/", messagesUiRoutes(ctx));
   app.route("/", uiRoutes(ctx));
   app.onError((err, c) => {
     ctx.log("unhandled error", { error: err.message });
