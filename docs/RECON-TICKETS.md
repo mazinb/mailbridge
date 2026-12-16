@@ -252,7 +252,7 @@ Revised order: **T11 → R1 → R2 → R3 → P1 … P13 → T12 → T13 → T14
 **Goal:** compose passes DATABASE_URL (env_file .secrets/recon-pg.env) and runs migrations at start; container connects to recon-pg via host gateway (add \`extra_hosts: host.docker.internal:host-gateway\` or use host network only if needed; recon-pg listens on 127.0.0.1:5433 — prefer attaching mailbridge-dev to recon-pg's docker network and using the container name). SQLite file kept untouched as backup.
 **Accept:** /health 200 with \`"db":"postgres"\`; counts in API equal pre-cutover; login with existing session jars still works; inject a test mail → appears; rollback = remove DATABASE_URL and rebuild.
 
-## P13 — docs
+## P13 — docs ✅ done (2026-12-16)
 README + docs/RECON.md: Postgres setup, migrations, backup/restore, rollback.
 
 

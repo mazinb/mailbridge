@@ -3,11 +3,11 @@
 Self-hosted, **Resend-compatible** email API for small projects. Send through your own SES account, receive mail into S3, and get **signed webhooks that include attachment download URLs**. Switching an app from Resend is a base-URL + key change.
 
 - **Send:** `POST /emails` (Resend request/response shape) -> SES v2 raw MIME (attachments, custom headers, idempotency key).
-- **Receive:** SES receipt rule -> S3 (raw MIME, any size up to SES's 40 MB) -> S3 event -> SQS -> mailbridge parses with [mailparser](https://github.com/nodemailer/mailparser), extracts attachments, stores an index in SQLite.
+- **Receive:** SES receipt rule -> S3 (raw MIME, any size up to SES's 40 MB) -> S3 event -> SQS -> mailbridge parses with [mailparser](https://github.com/nodemailer/mailparser), extracts attachments, stores an index in Postgres (SQLite fallback).
 - **Deliver:** Svix-compatible signed `email.received` webhooks (same shape as Resend, plus `text`, `html`, `sha256` and `download_url` per attachment), exponential-backoff retries (8 tries over ~2 days), replay endpoint.
 - **Read API:** `GET /emails/receiving/*` like Resend's, so code that fetches attachments only needs a new base URL.
 - **Configurable:** accepted recipient domains/addresses, routes and webhook targets are all in one YAML file. Nothing is hardcoded.
-- MIT, TypeScript, Hono, Node >= 22.13 (uses built-in `node:sqlite`), Docker.
+- MIT, TypeScript, Hono, Node >= 22.13, Docker. Storage: Postgres via [postgres.js](https://github.com/porsager/postgres) when `DATABASE_URL` is set, else SQLite (built-in `node:sqlite`).
 
 ## Cloudflare inbound (in progress)
 `worker/` holds a Cloudflare Email Worker (`mailbridge-inbound`) that forwards raw, HMAC-signed mail from CF Email Routing to this service's `/ingest/raw` — plan, limits and cutover steps in [docs/CLOUDFLARE.md](docs/CLOUDFLARE.md). Nothing deployed yet.
@@ -130,11 +130,19 @@ No API key needed — the HMAC authenticates the caller. Bodies over 25 MiB get 
 
 ## Operations
 - `GET /health` (queue counts), `GET /admin/deliveries?status=failed`, `POST /admin/replay/{email_id}` (admin scope).
-- **Web UI**: `GET /ui` — server-rendered inbox (no build step; htmx vendored at `src/ui/static/htmx.min.js`). Log in at `/ui/login` with an admin-scoped API key (cookie session). Inbox search uses SQLite FTS5; message HTML is sanitized on serve and shown in a sandboxed iframe; failed deliveries have replay buttons; workflow runs render an empty state until that feature lands.
+- **Web UI**: `GET /ui` — server-rendered inbox (no build step; htmx vendored at `src/ui/static/htmx.min.js`). Log in at `/ui/login` with an admin-scoped API key (cookie session). Inbox search uses FTS (SQLite FTS5, Postgres `tsvector`); message HTML is sanitized on serve and shown in a sandboxed iframe; failed deliveries have replay buttons; workflow runs render an empty state until that feature lands.
 - **Mailbox JSON API**: `GET /v1/messages` (list/search, unread first), `GET /v1/messages/{id}`, `POST /v1/messages/{id}/read`, `DELETE /v1/messages/{id}` (soft) — admin scope; see `docs/openapi.yaml`.
 - Schema migrations (`src/db.ts`) are idempotent: FTS5 index + triggers, plus guarded `ALTER TABLE` adding `read_at` / `thread_key` / `deleted_at` to `inbound`.
-- State is one SQLite file (`./data`); back it up (`sqlite3 .backup`). Raw mail/attachments live in S3 (30-day lifecycle by default).
 - Hard bounces and complaints are suppressed automatically; sends to suppressed addresses return `suppressed` without calling SES.
+
+## Storage: Postgres (default) and SQLite fallback
+All store access goes through the dialect-neutral repositories in `src/store/repos/` (`Db` interface in `src/store/db/`); the adapter is picked per process.
+
+- **Postgres**: set `DATABASE_URL` (e.g. `postgres://user:pass@host:5432/db`). Schema lives in `migrations/pg/*.sql`; apply with `npm run migrate:pg` (idempotent — applied files are tracked in `schema_migrations`, re-run applies 0). Search uses a stored `tsvector` column + GIN index (`websearch_to_tsquery`).
+- **SQLite fallback**: no `DATABASE_URL` -> `data/mailbridge.db`, schema ensured by `src/db.ts`. Used by the env-less test suite.
+- **One-time data move SQLite -> Postgres**: `npm run migrate:data` (`scripts/sqlite-to-pg.ts`) — read-only on the SQLite source, upserts by primary key so re-runs are safe, verifies per-table row counts/digests.
+- **Backup/restore (Postgres)**: `docker exec <pg-container> pg_dump -U <role> <db> | gzip > backup.sql.gz`; restore with `gunzip -c backup.sql.gz | docker exec -i <pg-container> psql -U <role> -d <db>`. SQLite: `sqlite3 data/mailbridge.db ".backup 'backup.db'"`. Raw mail/attachments live in S3 (30-day lifecycle by default) or the local `data/` store in dev.
+- **Rollback to SQLite**: snapshot Postgres first (`pg_dump`), then remove `DATABASE_URL` from the container env and recreate it — the app serves the last `data/mailbridge.db` snapshot; changes made on Postgres after that snapshot stay in Postgres until re-migrated with `migrate:data` reversed manually.
 
 ## Dev inbound injector (feat/dev-injector)
 
