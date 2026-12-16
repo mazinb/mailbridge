@@ -6,6 +6,9 @@ services:
   mailbridge-dev:
     build: .
     init: true
+    env_file:
+      - path: .secrets/google.env
+        required: false
     environment:
       MAILBRIDGE_CONFIG: /config/mailbridge.dev.yaml
       MAILBRIDGE_KEY_DEV: ${MAILBRIDGE_KEY_DEV:-dev-admin-changeMe}
