@@ -13,6 +13,7 @@ import { rulesApiRoutes } from "./recon/rules-api.js";
 import { startRuleRunner } from "./recon/rule-runner.js";
 import { workflowUiRoutes } from "./recon/ui/workflows.js";
 import { apiKeysRoutes } from "./recon/apikeys.js";
+import { appConnectRoutes } from "./recon/app-connect.js";
 import { mailboxesRoutes } from "./recon/mailboxes.js";
 import { messageExtrasRoutes } from "./recon/messages-extra.js";
 import { statsRoutes } from "./recon/stats.js";
@@ -45,6 +46,7 @@ export function createApp(ctx: Ctx): Hono {
   startRuleRunner(ctx);
   app.route("/", workflowUiRoutes(ctx));
   app.route("/", apiKeysRoutes(ctx));
+  app.route("/", appConnectRoutes(ctx));
   app.route("/", mailboxesRoutes(ctx));
   app.route("/", statsRoutes(ctx));
   app.route("/", reconUiRoutes(ctx));

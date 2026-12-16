@@ -281,6 +281,7 @@ const NAV: { key: NavKey; href: string; label: string; icon: string }[] = [
   { key: "mailboxes", href: "/mailboxes", label: "Mailboxes", icon: "inbox" },
   { key: "workflows", href: "/workflows", label: "Workflows", icon: "flow" },
   { key: "secrets", href: "/secrets", label: "PDF passwords", icon: "lock" },
+  { key: "none", href: "/settings/keys", label: "App keys", icon: "code" },
 ];
 
 /** Logged-in shell. */

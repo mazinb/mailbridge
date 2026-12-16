@@ -8,6 +8,7 @@ import { insertSession, upsertUserOnLogin } from "../store/repos/auth.js";
 import { SESSION_COOKIE, sha256hex } from "./principal.js";
 import { SESSION_TTL_S } from "./auth.js";
 import { authPage, mailLogo } from "./ui/layout.js";
+import { postLoginTarget } from "./app-connect.js";
 
 /**
  * Google sign-in for recon (Mazin 2026-12-16 13:32: "same Google login as before").
@@ -134,7 +135,8 @@ export function googleAuthRoutes(ctx: Ctx, exchange: GoogleExchange = defaultExc
       user_agent: c.req.header("user-agent") ?? null,
     });
     setCookie(c, SESSION_COOKIE, sid, { path: "/", httpOnly: true, sameSite: "Lax", secure, maxAge: SESSION_TTL_S });
-    return c.redirect("/", 302);
+    // App connect: return to /app/connect when sign-in started there (validated, same-site path only).
+    return c.redirect(postLoginTarget(c) ?? "/", 302);
   });
 
   return app;

@@ -201,3 +201,13 @@ its mobile mailbox from mailbridge instead of Resend.
 - Secrets: GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET (optional GOOGLE_REDIRECT_URI) from ~/projects/mailbridge/.secrets/google.env, passed into the container. Never logged.
 - The magic link stays as a dev-only fallback: its form is shown on /login only for loopback requests (no cf-connecting-ip header).
 - Cloudflare Email Sending for magic links was dropped (Mazin 13:32); nothing was changed for it.
+
+## 8. App connect and App keys (added 2026-12-16, Mazin t267u "one click and go to website and login with Google")
+
+- GET /app/connect?redirect_uri=zoroagent://recon-callback&state=<random>
+  - redirect_uri must match the allow-list exactly (APP_REDIRECT_ALLOWLIST in src/recon/app-connect.ts: zoroagent://recon-callback). Anything else gets a 400 page.
+  - Signed out: stores this URL in the HttpOnly cookie recon_next (10 min) and redirects to /auth/google. After Google, the callback returns to the stored URL instead of / (only a validated /app/connect?... path is accepted).
+  - Signed in: "Connect Zoro local agent?" page showing the signed-in email, with Connect and Cancel, protected by a CSRF token bound to the session.
+- POST /app/connect: Connect creates a per-device key (mbk_, stored as sha256 like other user keys) named "iOS app - <date>" and returns a page that opens redirect_uri?key=...&state=...&email=.... Cancel returns redirect_uri?error=access_denied&state=....
+- GET /settings/keys: lists the signed-in user's live API keys (prefix only) with Revoke. POST /settings/keys/{id}/revoke revokes one (CSRF). Linked as "App keys" in the top nav.
+- All reads and writes go through src/store/repos/auth.ts, so it works on SQLite and Postgres. Tests: test/recon-app-connect.test.ts (SQLite + pg legs).

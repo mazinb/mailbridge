@@ -82,6 +82,36 @@ components:
         name: { type: string }
         message: { type: string }
 paths:
+  /app/connect:
+    get:
+      summary: App connect. Signed out -> Google sign-in, then back here. Signed in -> "Connect Zoro local agent?" confirm page. Query redirect_uri (allow-listed, exact: zoroagent://recon-callback) and state (echoed back). 400 page for a redirect_uri not on the allow-list.
+      parameters:
+        - { name: redirect_uri, in: query, required: true, schema: { type: string } }
+        - { name: state, in: query, required: false, schema: { type: string } }
+      responses:
+        "200": { description: Confirm page (HTML) }
+        "302": { description: To /auth/google when signed out }
+        "400": { description: redirect_uri missing or not allow-listed }
+    post:
+      summary: Confirm (action=connect) creates a per-device mbk_ key named "iOS app - <date>" for the signed-in user and returns a page that opens redirect_uri?key=...&state=...&email=.... action=cancel returns redirect_uri?error=access_denied&state=.... Session cookie + CSRF required.
+      responses:
+        "200": { description: Page that hands the browser back to the app (HTML) }
+        "302": { description: Back to /app/connect when signed out }
+        "400": { description: redirect_uri not allow-listed }
+        "403": { description: Missing or invalid CSRF token }
+  /settings/keys:
+    get:
+      summary: App keys page (session cookie). Lists the user's live API keys (name, prefix, created, last used) with Revoke. Signed out -> /login.
+      responses:
+        "200": { description: App keys page (HTML) }
+        "302": { description: To /login }
+  /settings/keys/{id}/revoke:
+    post:
+      summary: Revoke one of the signed-in user's API keys (session cookie + CSRF).
+      responses:
+        "200": { description: App keys page with "Key revoked." }
+        "403": { description: Missing or invalid CSRF token }
+        "404": { description: Key not found or not owned by the user }
   /v1/rules:
     get:
       tags: [recon-rules]
