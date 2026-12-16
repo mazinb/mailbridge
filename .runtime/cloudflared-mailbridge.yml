@@ -8,7 +8,10 @@ ingress:
   - hostname: mailbridge-ingest.getzoro.com
     service: http_status:404
   - hostname: recon.getzoro.com
-    path: ^/(ingest|dev|admin|files|emails)(/|$)
+    path: ^/ui/static/
+    service: http://127.0.0.1:8790
+  - hostname: recon.getzoro.com
+    path: ^/(ingest|dev|admin|files|emails|ui)(/|$)
     service: http_status:404
   - hostname: recon.getzoro.com
     service: http://127.0.0.1:8790
