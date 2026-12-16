@@ -14,7 +14,8 @@
     "start": "node dist/index.js",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run",
-    "migrate:pg": "tsx scripts/migrate-pg.ts"
+    "migrate:pg": "tsx scripts/migrate-pg.ts",
+    "migrate:data": "tsx scripts/sqlite-to-pg.ts"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1190.0",
