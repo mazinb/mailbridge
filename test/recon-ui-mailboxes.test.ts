@@ -114,8 +114,15 @@ describe("recon ui: GET /mailboxes", () => {
     const bob = await login(app, "mazin.biviji1@gmail.com");
     await claimViaApi(app, alice, "uiboxalice");
 
+    // bob is the admin: sees other users' mailboxes in the admin section.
     const html = await (await app.request("/mailboxes", { headers: authed(bob) })).text();
-    expect(html).not.toContain("uiboxalice@getzoro.com");
+    expect(html).toContain("uiboxalice@getzoro.com");
+    expect(html).toContain("Other users");
+    // a normal user never sees another user's mailboxes
+    await claimViaApi(app, bob, "uiboxbob");
+    const aliceHtml = await (await app.request("/mailboxes", { headers: authed(alice) })).text();
+    expect(aliceHtml).not.toContain("uiboxbob@getzoro.com");
+    expect(aliceHtml).not.toContain("Other users");
   });
 });
 
