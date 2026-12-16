@@ -27,13 +27,25 @@ export function reconAuthRoutes(ctx: Ctx): Hono<PrincipalVars> {
   const secureCookie = ctx.cfg.recon.public_url.startsWith("https://");
 
   app.post("/auth/magic-link", async (c) => {
-    let body: unknown;
-    try {
-      body = await c.req.json();
-    } catch {
-      body = {};
+    const contentType = c.req.header("content-type") ?? "";
+    let email: string | undefined;
+    if (contentType.includes("form")) {
+      // Plain HTML form post (recon UI login page) instead of the JSON API shape.
+      try {
+        const v = (await c.req.parseBody())["email"];
+        email = typeof v === "string" ? normEmail(v) : undefined;
+      } catch {
+        email = undefined;
+      }
+    } else {
+      let body: unknown;
+      try {
+        body = await c.req.json();
+      } catch {
+        body = {};
+      }
+      email = normEmail((body as { email?: unknown })?.email);
     }
-    const email = normEmail((body as { email?: unknown })?.email);
     if (!email) return apiError(422, "invalid_email", "Provide an email address");
 
     let dev_link: string | undefined;
@@ -50,6 +62,13 @@ export function reconAuthRoutes(ctx: Ctx): Hono<PrincipalVars> {
         // Loopback convenience for curl tests: never via the public tunnel.
         if (ctx.cfg.send.provider === "log" && !c.req.header("cf-connecting-ip")) dev_link = url;
       }
+    }
+    // Browser form navigation gets a "check your inbox" page; the API keeps its JSON shape.
+    if (contentType.includes("form") && (c.req.header("accept") ?? "").includes("text/html")) {
+      const esc = (s: string): string => s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+      return c.html(
+        `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Check your inbox · recon</title></head>\n<body style="font:15px/1.5 system-ui,sans-serif;background:#f6f7f9"><div style="max-width:22rem;margin:4rem auto;background:#fff;border:1px solid #d8dee6;border-radius:8px;padding:1.5rem"><h1>Check your inbox</h1><p>If <strong>${esc(email)}</strong> has access, a sign-in link is on its way. It expires in 15 minutes.</p><p><a href="/login">Use a different address</a></p></div></body></html>`,
+      );
     }
     return c.json(dev_link ? { ok: true, dev_link } : { ok: true }, 202);
   });
@@ -95,6 +114,8 @@ export function reconAuthRoutes(ctx: Ctx): Hono<PrincipalVars> {
     const raw = getCookie(c, SESSION_COOKIE);
     if (raw) ctx.db.prepare("UPDATE sessions SET revoked_at = ? WHERE id_hash = ? AND revoked_at IS NULL").run(nowIso(), sha256hex(raw));
     deleteCookie(c, SESSION_COOKIE, { path: "/" });
+    // Browser form navigation goes back to the login page; the API keeps its JSON shape.
+    if ((c.req.header("accept") ?? "").includes("text/html")) return c.redirect("/login", 302);
     return c.json({ ok: true });
   };
   app.post("/auth/logout", logout);
