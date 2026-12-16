@@ -21,7 +21,8 @@ function safeEq(a: string, b: string): boolean {
   return x.length === y.length && timingSafeEqual(x, y);
 }
 
-function publicMessage(ctx: Ctx, id: string, full: boolean): Record<string, unknown> | undefined {
+/** Project a message row into its API shape (`full` adds body + attachments). */
+export function publicMessage(ctx: Ctx, id: string, full: boolean): Record<string, unknown> | undefined {
   const m = getMessage(ctx, id);
   if (!m) return undefined;
   const base: Record<string, unknown> = {

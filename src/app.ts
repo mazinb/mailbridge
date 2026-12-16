@@ -10,6 +10,7 @@ import { ingestRoutes } from "./ingest/routes.js";
 import { reconAuthRoutes } from "./recon/auth.js";
 import { apiKeysRoutes } from "./recon/apikeys.js";
 import { mailboxesRoutes } from "./recon/mailboxes.js";
+import { messageExtrasRoutes } from "./recon/messages-extra.js";
 import { statsRoutes } from "./recon/stats.js";
 import { uiRoutes } from "./ui/ui.js";
 import { workflowRoutes } from "./api/workflows.js";
@@ -27,6 +28,7 @@ export function createApp(ctx: Ctx): Hono {
   app.route("/", receivingRoutes(ctx));
   app.route("/", emailsRoutes(ctx));
   app.route("/", messagesRoutes(ctx));
+  app.route("/", messageExtrasRoutes(ctx));
   app.route("/", adminRoutes(ctx));
   app.route("/", eventsRoutes(ctx));
   app.route("/", workflowRoutes(ctx));
