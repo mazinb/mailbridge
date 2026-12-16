@@ -6,8 +6,8 @@ import { nowIso } from "../db.js";
 import { anyMatch, extractAddress } from "../match.js";
 import { emitEvent } from "../events/store.js";
 import { buildMime, toList, type EmailBody } from "../send/mime.js";
-
-interface SendRow { id: string; from_addr: string; to_json: string; subject: string | null; created_at: string; last_event: string }
+import { dbx } from "../store/repos/dbx.js";
+import { idempotencyHit, rememberIdempotency, sendById, suppressedAmong, recordSend } from "../store/repos/sends.js";
 
 /** Core send path shared by `/emails` and `/emails/batch`. Returns a Response on error. */
 async function sendOne(ctx: Ctx, keyName: string, b: EmailBody, idemKey?: string): Promise<{ id: string; status?: string } | Response> {
@@ -23,28 +23,27 @@ async function sendOne(ctx: Ctx, keyName: string, b: EmailBody, idemKey?: string
     return apiError(403, "invalid_from_address", `The ${domain || "from"} domain is not in send.allowed_from_domains`);
   }
 
+  const db = dbx(ctx);
   if (idemKey) {
-    const hit = ctx.db.prepare("SELECT send_id FROM idempotency WHERE key=? AND api_key=?").get(idemKey, keyName) as { send_id: string } | undefined;
-    if (hit) return { id: hit.send_id };
+    const seen = await idempotencyHit(db, idemKey, keyName);
+    if (seen) return { id: seen };
   }
 
   const all = [...toList(b.to), ...toList(b.cc), ...toList(b.bcc)].map(extractAddress);
-  const suppressed = new Set(
-    (ctx.db.prepare(`SELECT address FROM suppressions WHERE address IN (${all.map(() => "?").join(",")})`).all(...all) as { address: string }[]).map((r) => r.address),
-  );
+  const suppressed = new Set(await suppressedAmong(db, all));
   const live = all.filter((a) => !suppressed.has(a));
   const id = randomUUID();
   const now = nowIso();
   if (live.length === 0) {
-    ctx.db.prepare("INSERT INTO sends (id, api_key, from_addr, to_json, subject, created_at, last_event, last_event_at) VALUES (?,?,?,?,?,?,?,?)").run(id, keyName, fromAddr, JSON.stringify(all), b.subject, now, "suppressed", now);
+    await recordSend(db, { id, apiKey: keyName, fromAddr, to: all, subject: b.subject, at: now, lastEvent: "suppressed" });
     return { id, status: "suppressed" };
   }
 
   const raw = await buildMime(b);
   if (raw.length > ctx.cfg.send.max_bytes) return apiError(413, "payload_too_large", `Message is ${raw.length} bytes; limit ${ctx.cfg.send.max_bytes}`);
   const { messageId } = await ctx.sender.send({ raw, from: fromAddr, recipients: live, configurationSet: ctx.cfg.aws.ses_configuration_set });
-  ctx.db.prepare("INSERT INTO sends (id, ses_message_id, api_key, from_addr, to_json, subject, created_at, last_event, last_event_at) VALUES (?,?,?,?,?,?,?,?,?)").run(id, messageId, keyName, fromAddr, JSON.stringify(all), b.subject, now, "sent", now);
-  if (idemKey) ctx.db.prepare("INSERT OR IGNORE INTO idempotency (key, api_key, send_id, created_at) VALUES (?,?,?,?)").run(idemKey, keyName, id, now);
+  await recordSend(db, { id, sesMessageId: messageId, apiKey: keyName, fromAddr, to: all, subject: b.subject, at: now, lastEvent: "sent" });
+  if (idemKey) await rememberIdempotency(db, idemKey, keyName, id, now);
   await emitEvent(ctx, "email.sent", { emailId: id, source: "api", subject: b.subject, data: { from: fromAddr, to: all, api_key: keyName } });
   return { id };
 }
@@ -72,10 +71,10 @@ export function emailsRoutes(ctx: Ctx): Hono<AuthVars> {
     return c.json({ data });
   });
 
-  app.get("/emails/:id", auth, (c) => {
-    const row = ctx.db.prepare("SELECT * FROM sends WHERE id = ?").get(c.req.param("id")) as unknown as SendRow | undefined;
+  app.get("/emails/:id", auth, async (c) => {
+    const row = await sendById(dbx(ctx), c.req.param("id"));
     if (!row) return apiError(404, "not_found", "Email not found");
-    return c.json({ object: "email", id: row.id, from: row.from_addr, to: JSON.parse(row.to_json), subject: row.subject, created_at: row.created_at, last_event: row.last_event });
+    return c.json({ object: "email", id: row.id, from: row.from_addr, to: row.to, subject: row.subject, created_at: row.created_at, last_event: row.last_event });
   });
   return app;
 }

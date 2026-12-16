@@ -1,7 +1,7 @@
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, beforeAll, afterAll, beforeEach } from "vitest";
 import { createApp } from "../src/app.js";
 import { parseConfig } from "../src/config.js";
 import type { Ctx } from "../src/context.js";
@@ -170,12 +170,12 @@ routes:
     ctx.db.prepare("INSERT INTO sends (id, ses_message_id, api_key, from_addr, to_json, subject, created_at, last_event, last_event_at) VALUES (?,?,?,?,?,?,?,?,?)")
       .run("send1", "ses-1", "app", "a@example.com", "[]", "Sub", new Date().toISOString(), "sent", new Date().toISOString());
 
-    handleSesEvent(ctx, { eventType: "Send", mail: { messageId: "ses-1" } }); // not emitted
-    handleSesEvent(ctx, { eventType: "Delivery", mail: { messageId: "ses-1", destination: ["b@x.test"] } });
-    handleSesEvent(ctx, { eventType: "Bounce", bounceType: "Permanent", mail: { messageId: "ses-1" }, bounce: { bounceType: "Permanent", bouncedRecipients: [{ emailAddress: "b@x.test" }] } });
-    handleSesEvent(ctx, { eventType: "Complaint", mail: { messageId: "ses-1" }, complaint: { complainedRecipients: [{ emailAddress: "b@x.test" }] } });
-    handleSesEvent(ctx, { eventType: "DeliveryDelay", mail: { messageId: "ses-1" }, delay: { delayType: "Temporary" } });
-    handleSesEvent(ctx, { eventType: "Delivery", mail: { messageId: "unknown-ses" } }); // no send row: still emitted, email_id null
+    await handleSesEvent(ctx, { eventType: "Send", mail: { messageId: "ses-1" } }); // not emitted
+    await handleSesEvent(ctx, { eventType: "Delivery", mail: { messageId: "ses-1", destination: ["b@x.test"] } });
+    await handleSesEvent(ctx, { eventType: "Bounce", bounceType: "Permanent", mail: { messageId: "ses-1" }, bounce: { bounceType: "Permanent", bouncedRecipients: [{ emailAddress: "b@x.test" }] } });
+    await handleSesEvent(ctx, { eventType: "Complaint", mail: { messageId: "ses-1" }, complaint: { complainedRecipients: [{ emailAddress: "b@x.test" }] } });
+    await handleSesEvent(ctx, { eventType: "DeliveryDelay", mail: { messageId: "ses-1" }, delay: { delayType: "Temporary" } });
+    await handleSesEvent(ctx, { eventType: "Delivery", mail: { messageId: "unknown-ses" } }); // no send row: still emitted, email_id null
     await new Promise((r) => setTimeout(r, 5)); // let fire-and-forget emits land
 
     expect(types).toEqual([
@@ -347,5 +347,110 @@ describe.skipIf(!PG_URL)("events store on pg (recon P5)", () => {
     expect(one.id).toBe(sent!.id);
     expect(one.data).toEqual({ ok: 1 });
     expect((await app.request("/v1/events/evt_missing", { headers: auth })).status).toBe(404);
+  });
+});
+
+describe.skipIf(!PG_URL)("send / receive / admin surfaces on pg (P10)", () => {
+  let pg: PgStore | null = null;
+  beforeAll(async () => {
+    pg = await pgStore();
+  });
+  afterAll(async () => {
+    await pg?.db.close();
+  });
+
+  it("send path, idempotency, SES linkage, suppression, health, admin deliveries and receiving behave identically on pg", async () => {
+    const db = pg!.db;
+    const ctx = makeCtx(undefined, undefined, db);
+    const app = createApp(ctx);
+    const store = ctx.store as unknown as { put: (k: string, c: Buffer, t: string) => Promise<void> };
+    const post = (body: unknown, extra: Record<string, string> = {}) =>
+      app.request("/emails", {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: "Bearer mb_send", ...extra },
+        body: JSON.stringify(body),
+      });
+
+    // idempotency: the same Idempotency-Key replays the first id and sends once
+    const body = { from: "a@example.com", to: ["b@x.test", "c@x.test"], subject: "pg send", text: "yo" };
+    const first = await post(body, { "idempotency-key": "idem-pg-1" });
+    expect(first.status).toBe(200);
+    const { id } = (await first.json()) as { id: string };
+    const replay = await post(body, { "idempotency-key": "idem-pg-1" });
+    expect(((await replay.json()) as { id: string }).id).toBe(id);
+    expect(ctx.sender.sent).toHaveLength(1);
+
+    // raw pg row: to_json is a real jsonb array (never a pre-stringified string)
+    const raw = (await db.one("SELECT to_json, jsonb_typeof(to_json) AS kind, last_event FROM sends WHERE id = $1", [id])) as {
+      to_json: unknown;
+      kind: string;
+      last_event: string;
+    };
+    expect(raw.kind).toBe("array");
+    expect(raw.to_json).toEqual(["b@x.test", "c@x.test"]);
+    expect(raw.last_event).toBe("sent");
+
+    // GET /emails/:id serves the exact sqlite shape (to parsed, ISO created_at)
+    const got = (await (await app.request(`/emails/${id}`, { headers: { authorization: "Bearer mb_send" } })).json()) as {
+      object: string;
+      id: string;
+      from: string;
+      to: string[];
+      subject: string | null;
+      created_at: string;
+      last_event: string;
+    };
+    expect(got).toMatchObject({ object: "email", id, from: "a@example.com", subject: "pg send", last_event: "sent" });
+    expect(got.to).toEqual(["b@x.test", "c@x.test"]);
+    expect(new Date(got.created_at).toISOString()).toBe(got.created_at);
+
+    // SES delivery event links back to the send through ses_message_id
+    const ses = ((await db.one("SELECT ses_message_id FROM sends WHERE id = $1", [id]))!.ses_message_id) as string;
+    await handleSesEvent(ctx, { eventType: "Delivery", mail: { messageId: ses, destination: ["b@x.test"] } });
+    expect(((await db.one("SELECT last_event FROM sends WHERE id = $1", [id]))!).last_event).toBe("delivered");
+    await new Promise((r) => setTimeout(r, 5)); // fire-and-forget emit
+    const ev = (await db.one("SELECT email_id FROM events WHERE type = 'email.delivered'")) as { email_id: string | null };
+    expect(ev.email_id).toBe(id);
+
+    // hard bounce suppresses the address; a later send to only-suppressed recipients is a suppressed row
+    await handleSesEvent(ctx, {
+      eventType: "Bounce",
+      bounceType: "Permanent",
+      mail: { messageId: ses },
+      bounce: { bounceType: "Permanent", bouncedRecipients: [{ emailAddress: "c@x.test" }] },
+    });
+    expect(((await db.one("SELECT reason FROM suppressions WHERE address = $1", ["c@x.test"]))!).reason).toBe("hard_bounce");
+    const sup = await post({ from: "a@example.com", to: ["c@x.test"], subject: "pg suppressed", text: "y" });
+    expect(sup.status).toBe(200);
+    const supId = ((await sup.json()) as { id: string }).id;
+    expect(((await db.one("SELECT last_event FROM sends WHERE id = $1", [supId]))!).last_event).toBe("suppressed");
+
+    // ingest one message: health counters, admin deliveries and the receiving API read pg rows
+    await store.put("raw/pg-p10", await buildMime({ from: "Mazin <mazin@gmail.test>", to: "alice@example.com", subject: "pg P10 inbound", text: "hello" }), "message/rfc822");
+    const inj = await processRawObject(ctx, "raw/pg-p10");
+    expect(inj.status).toBe("routed");
+
+    const health = (await (await app.request("/health")).json()) as { ok: boolean; deliveries: { pending: number; failed: number } };
+    expect(health).toMatchObject({ ok: true, deliveries: { pending: 1, failed: 0 } });
+
+    const admin = (await (await app.request("/admin/deliveries", { headers: auth })).json()) as {
+      data: { id: number; email_id: string; status: string; attempts: number }[];
+    };
+    expect(admin.data).toHaveLength(1);
+    expect(admin.data[0]).toMatchObject({ email_id: inj.emailId, status: "pending" });
+    expect(typeof admin.data[0]!.id).toBe("number"); // pg int8 normalized, like sqlite
+
+    const list = (await (await app.request("/emails/receiving", { headers: { authorization: "Bearer mb_send" } })).json()) as {
+      object: string;
+      data: { id: string; to: string[]; from: string; status: string }[];
+    };
+    expect(list.object).toBe("list");
+    expect(list.data[0]).toMatchObject({ id: inj.emailId, status: "routed" });
+    expect(list.data[0]!.to).toEqual(["alice@example.com"]); // jsonb parsed, not a string
+
+    const detail = await app.request(`/emails/receiving/${inj.emailId}`, { headers: { authorization: "Bearer mb_send" } });
+    expect(detail.status).toBe(200);
+    expect(((await detail.json()) as { object: string }).object).toBe("email");
+    expect((await app.request("/emails/receiving/msg_missing", { headers: { authorization: "Bearer mb_send" } })).status).toBe(404);
   });
 });

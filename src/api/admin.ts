@@ -5,15 +5,16 @@ import { replay } from "../inbound/dispatch.js";
 import { LocalStore } from "../inbound/store.js";
 import { apiError } from "../auth.js";
 import { injectRawMessage } from "../dev/inject.js";
+import { dbx } from "../store/repos/dbx.js";
+import { recentDeliveries } from "../store/repos/deliveries.js";
 
 export function adminRoutes(ctx: Ctx): Hono<AuthVars> {
   const app = new Hono<AuthVars>();
   const auth = requireScope(ctx, "admin");
 
-  app.get("/admin/deliveries", auth, (c) => {
+  app.get("/admin/deliveries", auth, async (c) => {
     const status = c.req.query("status");
-    const rows = ctx.db.prepare(`SELECT * FROM deliveries ${status ? "WHERE status = ?" : ""} ORDER BY id DESC LIMIT 100`).all(...(status ? [status] : []));
-    return c.json({ data: rows });
+    return c.json({ data: await recentDeliveries(dbx(ctx), status) });
   });
 
   app.post("/admin/replay/:emailId", auth, async (c) => c.json({ requeued: await replay(ctx, c.req.param("emailId"), c.req.query("target")) }));

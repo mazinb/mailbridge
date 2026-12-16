@@ -2,19 +2,22 @@ import { createHash } from "node:crypto";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, beforeAll, afterAll } from "vitest";
 import { createApp } from "../src/app.js";
 import { parseConfig } from "../src/config.js";
 import type { Ctx } from "../src/context.js";
 import { migrate, openDb } from "../src/db.js";
-import { listMessages } from "../src/messages.js";
+import { listMessageRefs } from "../src/store/repos/messages.js";
+import { dbx } from "../src/store/repos/dbx.js";
 import { sanitizeHtml } from "../src/ui/sanitize.js";
 import { LocalStore } from "../src/inbound/store.js";
 import { LogSender } from "../src/send/log.js";
+import { PG_URL, pgStore, type PgStore } from "./pgstore.js";
+import type { Db } from "../src/store/db/types.js";
 
 const ADMIN_KEY = "mb_admin_test";
 
-function makeCtx() {
+function makeCtx(dbxHandle?: Db) {
   const cfg = parseConfig(
     `
 server: { base_url: "http://mb.test" }
@@ -30,6 +33,7 @@ api_keys:
   const ctx: Ctx = {
     cfg,
     db: openDb(":memory:"),
+    dbx: dbxHandle,
     store: new LocalStore(dir, "http://mb.test", "file-secret"),
     sender: new LogSender(),
     env: { ADMIN_KEY, SEND_KEY: "mb_send_test" },
@@ -93,7 +97,7 @@ async function login(app: ReturnType<typeof createApp>, key = ADMIN_KEY): Promis
 }
 
 describe("schema migration", () => {
-  it("is idempotent: safe to run twice, keeps FTS working and backfills thread keys", () => {
+  it("is idempotent: safe to run twice, keeps FTS working and backfills thread keys", async () => {
     const { ctx } = makeCtx();
     const id = seedMessage(ctx, { subject: "Re: Invoice 7" });
     expect(() => {
@@ -104,9 +108,9 @@ describe("schema migration", () => {
     for (const c of ["read_at", "thread_key", "deleted_at"]) expect(cols).toContain(c);
     const row = ctx.db.prepare("SELECT thread_key FROM inbound WHERE id = ?").get(id) as { thread_key: string };
     expect(row.thread_key).toBe("invoice 7");
-    // FTS still populated after re-running the migration
-    const { rows } = listMessages(ctx, { limit: 5, q: "invoice" });
-    expect(rows.map((r) => r.id)).toContain(id);
+    // FTS still populated after re-running the migration (repo path, dbx sqlite fallback)
+    const { ids } = await listMessageRefs(dbx(ctx), { q: "invoice" }, 5, 0);
+    expect(ids).toContain(id);
   });
 });
 
@@ -197,9 +201,9 @@ describe("message actions", () => {
     expect(del.status).toBe(200);
     const row = ctx.db.prepare("SELECT deleted_at FROM inbound WHERE id = ?").get(id) as { deleted_at: string | null };
     expect(row.deleted_at).toBeTruthy();
-    const { rows } = listMessages(ctx, { limit: 10 });
-    expect(rows.map((r) => r.id)).not.toContain(id);
-    expect(rows).toHaveLength(1);
+    const { ids } = await listMessageRefs(dbx(ctx), {}, 10, 0);
+    expect(ids).not.toContain(id);
+    expect(ids).toHaveLength(1);
     // direct get still returns the soft-deleted row with its deleted_at
     const api = await app.request(`/v1/messages/${id}`, { headers: { authorization: `Bearer ${ADMIN_KEY}` } });
     const body = (await api.json()) as { deleted_at: string | null };
@@ -269,5 +273,109 @@ describe("/v1/messages auth gate", () => {
     expect(body.total).toBe(7);
     expect(body.pages).toBe(3);
     expect(body.has_more).toBe(true);
+  });
+});
+
+describe.skipIf(!PG_URL)("legacy /ui on pg (P10)", () => {
+  let pg: PgStore | null = null;
+  beforeAll(async () => {
+    pg = await pgStore();
+  });
+  afterAll(async () => {
+    await pg?.db.close();
+  });
+
+  /** pg twin of seedMessage: jsonb arrays / booleans / timestamptz columns. */
+  async function pgSeed(over: Partial<{ subject: string; from: string; text: string; html: string; read: boolean }> = {}): Promise<string> {
+    const n = ++seq;
+    const id = `pg${String(n).padStart(3, "0")}`.padEnd(36, "f");
+    const at = new Date(Date.now() + n).toISOString();
+    await pg!.db.query(
+      `INSERT INTO inbound (id, s3_key, message_id, from_addr, to_json, cc_json, received_for_json, subject, text, html, text_truncated, size, verdicts_json, status, created_at, received_at, read_at, thread_key)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)`,
+      [
+        id, `raw/pgseed-${n}`, `<seed-${n}@example.com>`, over.from ?? "Alice <alice@example.com>",
+        ["bob@example.com"], [], ["bob@example.com"], over.subject ?? `Pg message ${n}`,
+        over.text ?? "hello pg", over.html ?? "", false, 128, {}, "routed", at, at,
+        over.read ? new Date().toISOString() : null, null,
+      ],
+    );
+    return id;
+  }
+
+  it("renders every page from pg rows: inbox, tsquery search, detail, read toggle, attachment, sent, events, failed, runs", async () => {
+    const db = pg!.db;
+    const { app, store } = makeCtx(db);
+    const cookie = await login(app);
+
+    const withAtt = await pgSeed({ subject: "Pg quarterly", text: "revenue is fine" });
+    await pgSeed({ subject: "Pg lunch", read: true });
+    const body = Buffer.from("%PDF pg bytes");
+    const attId = "att-pg-1";
+    await store.put("att/pg-1", body, "application/pdf");
+    await db.query(
+      "INSERT INTO attachments (id, email_id, filename, content_type, disposition, content_id, size, sha256, object_key) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)",
+      [attId, withAtt, "report.pdf", "application/pdf", "attachment", null, body.length, createHash("sha256").update(body).digest("hex"), "att/pg-1"],
+    );
+
+    // inbox list: unread rows render, jsonb To column never leaks
+    const inbox = await (await app.request("/ui", { headers: { cookie } })).text();
+    expect(inbox).toContain("Pg quarterly");
+    expect(inbox).toContain("Pg lunch");
+    expect(inbox).toContain(">unread<");
+
+    // search box hits the pg tsquery path
+    const search = await (await app.request("/ui?q=quarterly", { headers: { cookie } })).text();
+    expect(search).toContain("Pg quarterly");
+    expect(search).not.toContain(">Pg lunch<");
+
+    // detail page: To rendered from the jsonb array, attachments table present
+    const detail = await (await app.request(`/ui/messages/${withAtt}`, { headers: { cookie } })).text();
+    expect(detail).toContain("bob@example.com");
+    expect(detail).toContain("report.pdf");
+    expect(detail).toContain("Message-ID");
+
+    // html body endpoint
+    const htmlView = await app.request(`/ui/messages/${withAtt}/html`, { headers: { cookie } });
+    expect(htmlView.status).toBe(200);
+
+    // read toggle round-trip
+    const toggled = await app.request(`/ui/messages/${withAtt}/read?unread=1`, { method: "POST", headers: { cookie } });
+    expect(await toggled.text()).toContain(">unread<");
+    const readRow = (await db.one("SELECT read_at FROM inbound WHERE id = $1", [withAtt])) as { read_at: null };
+    expect(readRow.read_at).toBeNull();
+
+    // attachment bytes through the UI route
+    const dl = await app.request(`/ui/attachments/${attId}?dl=1`, { headers: { cookie } });
+    expect(dl.status).toBe(200);
+    expect(Buffer.from(await dl.arrayBuffer()).equals(body)).toBe(true);
+
+    // sent page from a jsonb to_json
+    await db.query(
+      "INSERT INTO sends (id, ses_message_id, api_key, from_addr, to_json, subject, created_at, last_event, last_event_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)",
+      ["send-pg-1", "ses-pg-1", "admin", "a@example.com", ["bob@example.com"], "Pg sent", new Date().toISOString(), "sent", new Date().toISOString()],
+    );
+    const sent = await (await app.request("/ui/sent", { headers: { cookie } })).text();
+    expect(sent).toContain("bob@example.com");
+    expect(sent).toContain("Pg sent");
+
+    // events + failed pages from delivery rows (pg identity ids)
+    await db.query(
+      "INSERT INTO deliveries (email_id, target, status, attempts, next_attempt_at, created_at, updated_at) VALUES ($1,$2,'pending',0,$3,$4,$5)",
+      [withAtt, "zoro", Date.now(), new Date().toISOString(), new Date().toISOString()],
+    );
+    await db.query(
+      "INSERT INTO deliveries (email_id, target, status, attempts, last_error, next_attempt_at, created_at, updated_at) VALUES ($1,$2,'failed',2,'boom',$3,$4,$5)",
+      [withAtt, "backup", Date.now(), new Date().toISOString(), new Date().toISOString()],
+    );
+    const events = await (await app.request("/ui/events", { headers: { cookie } })).text();
+    expect(events).toContain("zoro");
+    expect(events).toContain(">failed<");
+    const failed = await (await app.request("/ui/failed", { headers: { cookie } })).text();
+    expect(failed).toContain("boom");
+
+    // runs page: table exists on pg, renders the empty state without a crash
+    const runs = await app.request("/ui/runs", { headers: { cookie } });
+    expect(runs.status).toBe(200);
   });
 });

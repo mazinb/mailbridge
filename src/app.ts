@@ -22,13 +22,14 @@ import { mailboxesUiRoutes } from "./recon/ui/mailboxes.js";
 import { messagesUiRoutes } from "./recon/ui/messages.js";
 import { uiRoutes } from "./ui/ui.js";
 import { workflowRoutes } from "./api/workflows.js";
+import { dbx } from "./store/repos/dbx.js";
+import { deliveryStatusCounts } from "./store/repos/deliveries.js";
 
 /** Route order matters: `/emails/receiving` must be registered before `/emails/:id`. */
 export function createApp(ctx: Ctx): Hono {
   const app = new Hono();
-  app.get("/health", (c) => {
-    const pending = (ctx.db.prepare("SELECT COUNT(*) AS n FROM deliveries WHERE status='pending'").get() as { n: number }).n;
-    const failed = (ctx.db.prepare("SELECT COUNT(*) AS n FROM deliveries WHERE status='failed'").get() as { n: number }).n;
+  app.get("/health", async (c) => {
+    const { pending, failed } = await deliveryStatusCounts(dbx(ctx));
     return c.json({ ok: true, version: "0.1.0", send_provider: ctx.cfg.send.provider, deliveries: { pending, failed } });
   });
   app.use("/emails*", bodyLimit({ maxSize: 56 * 1024 * 1024, onError: (c) => c.json({ statusCode: 413, name: "payload_too_large", message: "Body too large" }, 413) }));

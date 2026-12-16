@@ -373,18 +373,25 @@ export interface UiListRow {
   processing_status: string | null;
   read_at: string | null;
   thread_key: string | null;
+  status: string;
 }
 
-/** Full rows for the recon UI mailbox list: the API filter, unread-first ordering, capped. */
-export async function uiMailboxRows(db: Db, f: MessageFilter, limit: number): Promise<UiListRow[]> {
+/** Full rows + total for the recon UI mailbox list and the legacy /ui inbox: the API filter, unread-first ordering, capped. */
+export async function uiMailboxPage(db: Db, f: MessageFilter, limit: number, offset = 0): Promise<{ rows: UiListRow[]; total: number }> {
   const { join, wheres, params } = listBits(db, f);
+  const whereSql = `WHERE ${wheres.join(" AND ")}`;
+  const totalRow = await db.one(`SELECT COUNT(*) AS n FROM inbound m ${join} ${whereSql}`, params);
   const rows = await db.query(
-    `SELECT m.id, m.from_addr, m.subject, m.received_at, m.processing_status, m.read_at, m.thread_key FROM inbound m ${join}
-     WHERE ${wheres.join(" AND ")}
-     ORDER BY (m.read_at IS NULL) DESC, m.received_at DESC, ${recency(db, "DESC")} LIMIT $${params.length + 1}`,
-    [...params, limit],
+    `SELECT m.id, m.from_addr, m.subject, m.received_at, m.processing_status, m.read_at, m.thread_key, m.status FROM inbound m ${join}
+     ${whereSql}
+     ORDER BY (m.read_at IS NULL) DESC, m.received_at DESC, ${recency(db, "DESC")} LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+    [...params, limit, offset],
   );
-  return rows.map((r) => ({
+  return { rows: rows.map(toUiListRow), total: Number(totalRow?.n ?? 0) };
+}
+
+function toUiListRow(r: Record<string, unknown>): UiListRow {
+  return {
     id: r.id as string,
     from_addr: r.from_addr as string,
     subject: (r.subject as string | null) ?? null,
@@ -392,7 +399,41 @@ export async function uiMailboxRows(db: Db, f: MessageFilter, limit: number): Pr
     processing_status: (r.processing_status as string | null) ?? null,
     read_at: r.read_at == null ? null : iso(r.read_at),
     thread_key: (r.thread_key as string | null) ?? null,
-  }));
+    status: r.status as string,
+  };
+}
+
+/** Rows only, for callers that render the page without the count (recon UI mailbox list). */
+export async function uiMailboxRows(db: Db, f: MessageFilter, limit: number, offset = 0): Promise<UiListRow[]> {
+  return (await uiMailboxPage(db, f, limit, offset)).rows;
+}
+
+/** Row for the legacy Resend-compatible receiving list (no scope/soft-delete filter, newest first). */
+export interface ReceivingListRow {
+  id: string;
+  from_addr: string;
+  to: string[];
+  subject: string | null;
+  created_at: string;
+  status: string;
+}
+
+export async function receivingPage(db: Db, limit: number): Promise<ReceivingListRow[]> {
+  const rows = await db.query(
+    "SELECT id, from_addr, to_json, subject, received_at, status FROM inbound ORDER BY received_at DESC LIMIT $1",
+    [limit],
+  );
+  return rows.map((r) => {
+    const raw = r.to_json;
+    return {
+      id: r.id as string,
+      from_addr: r.from_addr as string,
+      to: (typeof raw === "string" ? JSON.parse(raw) : raw) as string[],
+      subject: (r.subject as string | null) ?? null,
+      created_at: iso(r.received_at),
+      status: r.status as string,
+    };
+  });
 }
 
 export interface UiThreadRow {

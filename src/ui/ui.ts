@@ -6,20 +6,21 @@ import { getCookie } from "hono/cookie";
 import type { Ctx } from "../context.js";
 import { apiError } from "../auth.js";
 import { replay } from "../inbound/dispatch.js";
+import { adminKeyMatches, issueSession, requireSession, SESSION_COOKIE, type SessionVars } from "./session.js";
+import { sanitizeHtml, sandboxedDocument } from "./sanitize.js";
+import { deleteCookie } from "hono/cookie";
+import { dbx } from "../store/repos/dbx.js";
 import {
   attachmentsForMessage,
   getAttachment,
   getMessage,
-  listDeliveries,
-  listMessages,
-  listSends,
-  workflowRunsAvailable,
+  markRead as markReadRow,
+  uiMailboxPage,
   type MessageRow,
-} from "../messages.js";
-import { adminKeyMatches, issueSession, requireSession, SESSION_COOKIE, type SessionVars } from "./session.js";
-import { sanitizeHtml, sandboxedDocument } from "./sanitize.js";
-import { deleteCookie } from "hono/cookie";
-import { markRead as markReadRow } from "../messages.js";
+} from "../store/repos/messages.js";
+import { deliveriesPage, deliveryTarget } from "../store/repos/deliveries.js";
+import { sendsPage } from "../store/repos/sends.js";
+import { listWorkflowRuns, workflowRunsTableExists } from "../store/repos/runs.js";
 
 const PAGE_SIZE = 20;
 
@@ -88,12 +89,14 @@ dl.meta dt { color: #68788c; } dl.meta dd { margin: 0; overflow-wrap: anywhere; 
 <main>${body}</main></body></html>`;
 }
 
-function unreadBadge(m: MessageRow): string {
+function unreadBadge(m: Pick<MessageRow, "id" | "read_at">): string {
   return m.read_at ? `<span class="badge">read</span>` : `<span class="badge warn" data-readbadge="${esc(m.id)}">unread</span>`;
 }
 
-function inboxPage(ctx: Ctx, page: number, q: string, unreadOnly: boolean): string {
-  const { rows, total } = listMessages(ctx, { limit: PAGE_SIZE, offset: (page - 1) * PAGE_SIZE, q: q || undefined, unreadOnly });
+const iso = (v: string | Date): string => (v instanceof Date ? v.toISOString() : v);
+
+async function inboxPage(ctx: Ctx, page: number, q: string, unreadOnly: boolean): Promise<string> {
+  const { rows, total } = await uiMailboxPage(dbx(ctx), { q: q || undefined, unreadOnly }, PAGE_SIZE, (page - 1) * PAGE_SIZE);
   const pages = Math.max(1, Math.ceil(total / PAGE_SIZE));
   const qs = (p: number) => `/ui?page=${p}${q ? `&q=${encodeURIComponent(q)}` : ""}${unreadOnly ? "&unread=1" : ""}`;
   const body = `
@@ -115,8 +118,10 @@ ${rows.length ? "" : `<tr><td colspan="4" class="empty">No messages${q ? ` match
   return layout("Inbox", "inbox", body);
 }
 
-function messagePage(ctx: Ctx, m: MessageRow): string {
-  const atts = attachmentsForMessage(ctx, m.id);
+async function messagePage(ctx: Ctx, m: MessageRow): Promise<string> {
+  const to = m.to_json as string[];
+  const cc = m.cc_json as string[];
+  const atts = await attachmentsForMessage(dbx(ctx), m.id);
   const attRows = atts
     .map(
       (a) =>
@@ -133,10 +138,10 @@ function messagePage(ctx: Ctx, m: MessageRow): string {
 <dl class="meta">
 <dt>Message-ID</dt><dd>${esc(m.message_id ?? "–")}</dd>
 <dt>From</dt><dd>${esc(m.from_addr)}</dd>
-<dt>To</dt><dd>${esc(JSON.parse(m.to_json).join(", "))}</dd>
-${JSON.parse(m.cc_json).length ? `<dt>Cc</dt><dd>${esc(JSON.parse(m.cc_json).join(", "))}</dd>` : ""}
+<dt>To</dt><dd>${esc(to.join(", "))}</dd>
+${cc.length ? `<dt>Cc</dt><dd>${esc(cc.join(", "))}</dd>` : ""}
 <dt>Thread</dt><dd>${esc(m.thread_key ?? "–")}</dd>
-<dt>Received</dt><dd>${esc(m.received_at)}</dd>
+<dt>Received</dt><dd>${esc(iso(m.received_at))}</dd>
 <dt>Size</dt><dd>${fmtBytes(m.size)}</dd>
 </dl>
 <h2>Body</h2>
@@ -147,7 +152,6 @@ ${!m.html && !m.text ? `<div class="empty">Empty body.</div>` : ""}
 ${atts.length ? `<table class="list"><tr><th>Filename</th><th>Type</th><th>Size</th><th>SHA-256</th></tr>${attRows}</table>` : `<div class="empty">No attachments.</div>`}`;
   return layout(m.subject || "Message", "inbox", body);
 }
-
 /** All /ui browser routes. HTML is server-rendered; interactivity is plain htmx over form posts. */
 export function uiRoutes(ctx: Ctx): Hono<SessionVars> {
   const app = new Hono<SessionVars>();
@@ -188,32 +192,32 @@ export function uiRoutes(ctx: Ctx): Hono<SessionVars> {
     return c.redirect("/ui/login");
   });
 
-  app.get("/ui", auth, (c) => c.html(inboxPage(ctx, pageParam(c.req.query("page")), c.req.query("q") ?? "", c.req.query("unread") === "1")));
+  app.get("/ui", auth, async (c) => c.html(await inboxPage(ctx, pageParam(c.req.query("page")), c.req.query("q") ?? "", c.req.query("unread") === "1")));
 
-  app.get("/ui/messages/:id", auth, (c) => {
-    const m = getMessage(ctx, c.req.param("id"));
+  app.get("/ui/messages/:id", auth, async (c) => {
+    const m = await getMessage(dbx(ctx), c.req.param("id"));
     if (!m || m.deleted_at) return apiError(404, "not_found", "Message not found");
-    return c.html(messagePage(ctx, m));
+    return c.html(await messagePage(ctx, m));
   });
 
   /** Sanitized HTML body for the sandboxed iframe (scripts/styles/on* handlers stripped at serve time). */
-  app.get("/ui/messages/:id/html", auth, (c) => {
-    const m = getMessage(ctx, c.req.param("id"));
+  app.get("/ui/messages/:id/html", auth, async (c) => {
+    const m = await getMessage(dbx(ctx), c.req.param("id"));
     if (!m) return apiError(404, "not_found", "Message not found");
     const safe = m.html ? sanitizeHtml(m.html) : `<pre>${esc(m.text ?? "")}</pre>`;
     return c.html(sandboxedDocument(safe));
   });
 
-  app.post("/ui/messages/:id/read", auth, (c) => {
+  app.post("/ui/messages/:id/read", auth, async (c) => {
     const id = c.req.param("id");
     const unread = c.req.query("unread") === "1";
-    const ok = unread ? markReadRow(ctx, id, false) : markReadRow(ctx, id, true);
+    const ok = await markReadRow(dbx(ctx), id, !unread);
     if (!ok) return apiError(404, "not_found", "Message not found");
     return c.html(unread ? `<span class="badge warn" data-readbadge="${esc(id)}">unread</span>` : `<span class="badge" data-readbadge="${esc(id)}">read</span>`);
   });
 
   app.get("/ui/attachments/:id", auth, async (c) => {
-    const a = getAttachment(ctx, c.req.param("id"));
+    const a = await getAttachment(dbx(ctx), c.req.param("id"));
     if (!a) return apiError(404, "not_found", "Attachment not found");
     let body: Buffer;
     try {
@@ -229,9 +233,9 @@ export function uiRoutes(ctx: Ctx): Hono<SessionVars> {
     });
   });
 
-  app.get("/ui/sent", auth, (c) => {
+  app.get("/ui/sent", auth, async (c) => {
     const page = pageParam(c.req.query("page"));
-    const { rows, total } = listSends(ctx, PAGE_SIZE, (page - 1) * PAGE_SIZE);
+    const { rows, total } = await sendsPage(dbx(ctx), PAGE_SIZE, (page - 1) * PAGE_SIZE);
     const pages = Math.max(1, Math.ceil(total / PAGE_SIZE));
     const body = `
 <h1>Sent <span class="muted">(${total})</span></h1>
@@ -239,7 +243,7 @@ export function uiRoutes(ctx: Ctx): Hono<SessionVars> {
 ${rows
   .map(
     (s) =>
-      `<tr><td>${esc(s.from_addr)}</td><td>${esc(JSON.parse(s.to_json).join(", "))}</td><td>${esc(s.subject ?? "")}</td><td class="muted">${esc(s.created_at)}</td><td><span class="badge">${esc(s.last_event)}</span></td></tr>`,
+      `<tr><td>${esc(s.from_addr)}</td><td>${esc(s.to.join(", "))}</td><td>${esc(s.subject ?? "")}</td><td class="muted">${esc(s.created_at)}</td><td><span class="badge">${esc(s.last_event)}</span></td></tr>`,
   )
   .join("\n")}
 ${rows.length ? "" : `<tr><td colspan="5" class="empty">Nothing sent yet.</td></tr>`}</table>
@@ -247,9 +251,9 @@ ${rows.length ? "" : `<tr><td colspan="5" class="empty">Nothing sent yet.</td></
     return c.html(layout("Sent", "sent", body));
   });
 
-  app.get("/ui/events", auth, (c) => {
+  app.get("/ui/events", auth, async (c) => {
     const page = pageParam(c.req.query("page"));
-    const { rows, total, table } = listDeliveries(ctx, undefined, PAGE_SIZE, (page - 1) * PAGE_SIZE);
+    const { rows, total, table } = await deliveriesPage(dbx(ctx), undefined, PAGE_SIZE, (page - 1) * PAGE_SIZE);
     const pages = Math.max(1, Math.ceil(total / PAGE_SIZE));
     const statusBadge = (s: string) => `<span class="badge ${s === "ok" ? "ok" : s === "failed" ? "err" : "warn"}">${esc(s)}</span>`;
     const body = `
@@ -267,8 +271,8 @@ ${rows.length ? "" : `<tr><td colspan="7" class="empty">No delivery events yet.<
     return c.html(layout("Events", "events", body));
   });
 
-  app.get("/ui/failed", auth, (c) => {
-    const { rows, total, table } = listDeliveries(ctx, "failed", PAGE_SIZE, 0);
+  app.get("/ui/failed", auth, async (c) => {
+    const { rows, total, table } = await deliveriesPage(dbx(ctx), "failed", PAGE_SIZE, 0);
     const body = `
 <h1>Failed deliveries <span class="muted">(${total})</span></h1>
 ${table && rows.length ? `<table class="list"><tr><th>Message</th><th>Target</th><th>Attempts</th><th>Last error</th><th></th></tr>
@@ -284,18 +288,18 @@ ${rows
 
   /** Re-queue a failed delivery via the existing replay path, then show the list again. */
   app.post("/ui/deliveries/:id/replay", auth, async (c) => {
-    const id = Number(c.req.param("id"));
-    const row = ctx.db.prepare("SELECT email_id, target FROM deliveries WHERE id = ?").get(id) as { email_id: string; target: string } | undefined;
+    const row = await deliveryTarget(dbx(ctx), Number(c.req.param("id")));
     if (!row) return apiError(404, "not_found", "Delivery not found");
     await replay(ctx, row.email_id, row.target);
     return c.redirect("/ui/failed");
   });
 
-  app.get("/ui/runs", auth, (c) => {
-    const has = workflowRunsAvailable(ctx);
+  app.get("/ui/runs", auth, async (c) => {
+    const db = dbx(ctx);
+    const has = await workflowRunsTableExists(db);
     let rows = "";
     if (has) {
-      const data = ctx.db.prepare("SELECT * FROM workflow_runs LIMIT 50").all() as Record<string, unknown>[];
+      const data = await listWorkflowRuns(db, undefined, 50);
       rows = `<table class="list"><tr>${Object.keys(data[0] ?? { id: "" }).map((k) => `<th>${esc(k)}</th>`).join("")}</tr>
 ${data.map((r) => `<tr>${Object.values(r).map((v) => `<td>${esc(v)}</td>`).join("")}</tr>`).join("\n")}</table>`;
     }

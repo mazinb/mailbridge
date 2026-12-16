@@ -93,3 +93,89 @@ export async function deliveryStatesForEmail(db: Db, emailId: string): Promise<D
   const rows = await db.query("SELECT status, last_error FROM deliveries WHERE email_id = $1 ORDER BY id", [emailId]);
   return rows.map((r) => ({ status: r.status as string, last_error: (r.last_error as string | null) ?? null }));
 }
+
+// --- Legacy surfaces (P10): /health counters, admin listing, /ui events pages. ---
+
+/** Whether the deliveries table exists yet (older databases predate it; the UI renders an empty state). */
+export async function deliveriesTableExists(db: Db): Promise<boolean> {
+  if (db.flavor === "postgres") {
+    const row = await db.one("SELECT to_regclass('deliveries') AS t");
+    return !!row && row.t != null;
+  }
+  const row = await db.one("SELECT 1 AS ok FROM sqlite_master WHERE type='table' AND name='deliveries'");
+  return !!row;
+}
+
+/** One delivery row as the UI / admin surfaces render it (id/attempts numbers, ISO timestamps). */
+export interface DeliveryRecord {
+  id: number;
+  email_id: string;
+  target: string;
+  status: string;
+  attempts: number;
+  next_attempt_at: number;
+  last_http_status: number | null;
+  last_error: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+const DELIVERY_COLS = "id, email_id, target, status, attempts, next_attempt_at, last_http_status, last_error, created_at, updated_at";
+
+function toDelivery(r: Record<string, unknown>): DeliveryRecord {
+  const iso = (v: unknown): string => (v instanceof Date ? (v as Date).toISOString() : (v as string));
+  return {
+    id: Number(r.id),
+    email_id: r.email_id as string,
+    target: r.target as string,
+    status: r.status as string,
+    attempts: Number(r.attempts),
+    next_attempt_at: Number(r.next_attempt_at),
+    last_http_status: r.last_http_status == null ? null : Number(r.last_http_status),
+    last_error: (r.last_error as string | null) ?? null,
+    created_at: iso(r.created_at),
+    updated_at: iso(r.updated_at),
+  };
+}
+
+/** Newest-first page of deliveries, optionally by status (the /ui events and failed views). */
+export async function deliveriesPage(
+  db: Db,
+  status: string | undefined,
+  limit: number,
+  offset: number,
+): Promise<{ rows: DeliveryRecord[]; total: number; table: boolean }> {
+  if (!(await deliveriesTableExists(db))) return { rows: [], total: 0, table: false };
+  const where = status ? "WHERE status = $1" : "";
+  const params: unknown[] = status ? [status] : [];
+  const totalRow = await db.one(`SELECT COUNT(*) AS n FROM deliveries ${where}`, params);
+  const rows = await db.query(
+    `SELECT ${DELIVERY_COLS} FROM deliveries ${where} ORDER BY id DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+    [...params, limit, offset],
+  );
+  return { rows: rows.map(toDelivery), total: Number(totalRow?.n ?? 0), table: true };
+}
+
+/** The 100 newest deliveries for GET /admin/deliveries, optionally filtered by status. */
+export async function recentDeliveries(db: Db, status: string | undefined): Promise<DeliveryRecord[]> {
+  const where = status ? "WHERE status = $1" : "";
+  const rows = await db.query(`SELECT ${DELIVERY_COLS} FROM deliveries ${where} ORDER BY id DESC LIMIT 100`, status ? [status] : []);
+  return rows.map(toDelivery);
+}
+
+/** The (email_id, target) pair of one delivery, for the /ui replay action. */
+export async function deliveryTarget(db: Db, id: number): Promise<{ email_id: string; target: string } | undefined> {
+  const row = await db.one("SELECT email_id, target FROM deliveries WHERE id = $1", [id]);
+  return row ? { email_id: row.email_id as string, target: row.target as string } : undefined;
+}
+
+/** Pending/failed delivery counters for GET /health. */
+export async function deliveryStatusCounts(db: Db): Promise<{ pending: number; failed: number }> {
+  const rows = await db.query(`SELECT status, COUNT(*) AS n FROM deliveries WHERE status IN ('pending', 'failed') GROUP BY status`);
+  const counts = { pending: 0, failed: 0 };
+  for (const r of rows) {
+    if (r.status === "pending") counts.pending = Number(r.n);
+    if (r.status === "failed") counts.failed = Number(r.n);
+  }
+  return counts;
+}

@@ -1,6 +1,8 @@
 import type { Ctx } from "../context.js";
 import { nowIso } from "../db.js";
 import { emitEvent, type EventType } from "../events/store.js";
+import { dbx } from "../store/repos/dbx.js";
+import { markSendEvent, sendByMessageId, suppressAddresses } from "../store/repos/sends.js";
 
 interface SesEvent {
   eventType?: string;
@@ -23,22 +25,21 @@ const EMIT: Record<string, EventType> = {
 };
 
 /** Apply an SES configuration-set event (SES JSON, optionally SNS-unwrapped already). Hard bounces and complaints suppress the address. */
-export function handleSesEvent(ctx: Ctx, body: unknown): void {
+export async function handleSesEvent(ctx: Ctx, body: unknown): Promise<void> {
   const ev = body as SesEvent;
   const type = ev.eventType ?? ev.notificationType;
   const id = ev.mail?.messageId;
   if (!type || !id) return;
   const last = MAP[type] ?? type.toLowerCase();
-  ctx.db.prepare("UPDATE sends SET last_event=?, last_event_at=? WHERE ses_message_id=?").run(last, nowIso(), id);
-  const suppress = (addrs: string[], reason: string) => {
-    for (const a of addrs) ctx.db.prepare("INSERT OR IGNORE INTO suppressions (address, reason, created_at) VALUES (?,?,?)").run(a.toLowerCase(), reason, nowIso());
-  };
-  if (type === "Bounce" && ev.bounce?.bounceType === "Permanent") suppress((ev.bounce.bouncedRecipients ?? []).map((r) => r.emailAddress), "hard_bounce");
-  if (type === "Complaint") suppress((ev.complaint?.complainedRecipients ?? []).map((r) => r.emailAddress), "complaint");
+    const db = dbx(ctx);
+  await markSendEvent(db, id, last, nowIso());
+  const suppress = (addrs: string[], reason: string) => suppressAddresses(db, addrs.map((a) => a.toLowerCase()), reason, nowIso());
+  if (type === "Bounce" && ev.bounce?.bounceType === "Permanent") await suppress((ev.bounce.bouncedRecipients ?? []).map((r) => r.emailAddress), "hard_bounce");
+  if (type === "Complaint") await suppress((ev.complaint?.complainedRecipients ?? []).map((r) => r.emailAddress), "complaint");
 
   const emitted = EMIT[type];
   if (!emitted) return; // sent/rejected stay out of the event log per spec
-  const sendRow = ctx.db.prepare("SELECT id, subject FROM sends WHERE ses_message_id=?").get(id) as { id: string; subject: string | null } | undefined;
+  const sendRow = await sendByMessageId(db, id);
   const data: Record<string, unknown> = { ses_message_id: id, destination: ev.mail?.destination ?? [] };
   if (type === "Bounce") {
     data.bounce_type = ev.bounce?.bounceType ?? null;
