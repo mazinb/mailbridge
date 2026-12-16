@@ -89,7 +89,7 @@ paths:
       responses: { '200': { description: '{data:[Rule]}' } }
     post:
       tags: [recon-rules]
-      summary: Create a rule {name, mailbox_id?, enabled?, priority?, match:{from?, subject_contains?, has_attachment?, has_pdf?}, actions:[{type: pdf_unlock|parse|webhook|forward|label, ...}]}
+      summary: 'Create a rule {name, mailbox_id?, enabled?, priority?, match:{from?, subject_contains?, has_attachment?, has_pdf?}, actions:[{type: pdf_unlock|parse|webhook|forward|label, ...}]}'
       responses: { '201': { description: Rule }, '422': { description: validation error } }
   /v1/rules/{id}:
     get:
@@ -110,7 +110,7 @@ paths:
   /v1/rules/{id}/test:
     post:
       tags: [recon-rules]
-      summary: Run the caller's rules against a message {message_id}
+      summary: 'Run the caller''s rules against a message {message_id}'
       parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
       responses: { '200': { description: '{ran, runs}' } }
   /v1/rule-runs:
@@ -125,7 +125,7 @@ paths:
       responses: { '200': { description: '{data:[{id, name, kind, created_at}]}' } }
     post:
       tags: [recon-secrets]
-      summary: Store a secret {name, value, kind?: pdf_password|generic}; encrypted with AES-256-GCM
+      summary: 'Store a secret {name, value, kind?: pdf_password|generic}; encrypted with AES-256-GCM'
       responses: { '201': { description: '{id, name, kind, created_at}' }, '503': { description: secrets_disabled } }
   /v1/secrets/{id}:
     delete:
