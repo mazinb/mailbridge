@@ -13,7 +13,8 @@
     "build": "tsc -p tsconfig.json && cp -r src/ui/static dist/ui/",
     "start": "node dist/index.js",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "migrate:pg": "tsx scripts/migrate-pg.ts"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1190.0",
