@@ -283,11 +283,11 @@ ${rows
   });
 
   /** Re-queue a failed delivery via the existing replay path, then show the list again. */
-  app.post("/ui/deliveries/:id/replay", auth, (c) => {
+  app.post("/ui/deliveries/:id/replay", auth, async (c) => {
     const id = Number(c.req.param("id"));
     const row = ctx.db.prepare("SELECT email_id, target FROM deliveries WHERE id = ?").get(id) as { email_id: string; target: string } | undefined;
     if (!row) return apiError(404, "not_found", "Delivery not found");
-    replay(ctx, row.email_id, row.target);
+    await replay(ctx, row.email_id, row.target);
     return c.redirect("/ui/failed");
   });
 

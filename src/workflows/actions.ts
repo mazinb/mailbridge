@@ -6,6 +6,8 @@ import { buildMime } from "../send/mime.js";
 import type { EventRecord } from "../events/bus.js";
 import { render } from "./render.js";
 import type { Workflow, WorkflowAction } from "./schema.js";
+import { dbx } from "../store/repos/dbx.js";
+import { addEmailTag } from "../store/repos/tags.js";
 
 const execFileP = (script: string, input: string, timeoutMs: number): Promise<{ stdout: string }> =>
   new Promise((res, rej) => {
@@ -134,7 +136,7 @@ export async function runAction(ctx: Ctx, wf: Workflow, action: WorkflowAction, 
       if (!event.email_id) return { ok: false, error: "event has no email_id to tag" };
       if (dryRun) return { ok: true, dry: true, detail: { email_id: event.email_id, tag } };
       try {
-        ctx.db.prepare("INSERT OR IGNORE INTO email_tags (email_id, tag, created_at) VALUES (?,?,?)").run(event.email_id, tag, new Date().toISOString());
+        await addEmailTag(dbx(ctx), event.email_id, tag, new Date().toISOString());
         return { ok: true, detail: { tag } };
       } catch (e) {
         return { ok: false, error: e instanceof Error ? e.message : String(e) };

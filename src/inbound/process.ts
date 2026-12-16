@@ -135,6 +135,6 @@ export async function processRawObject(ctx: Ctx, key: string): Promise<ProcessRe
   } else if (status === "quarantined") {
     await emitEvent(ctx, "email.quarantined", { emailId, source: "inbound", subject: parsed.subject ?? null, data: { from, to, verdicts } });
   }
-  recomputeProcessing(ctx, emailId);
+  await recomputeProcessing(ctx, emailId);
   return { emailId, status, deliveries: targets };
 }

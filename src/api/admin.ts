@@ -16,7 +16,7 @@ export function adminRoutes(ctx: Ctx): Hono<AuthVars> {
     return c.json({ data: rows });
   });
 
-  app.post("/admin/replay/:emailId", auth, (c) => c.json({ requeued: replay(ctx, c.req.param("emailId"), c.req.query("target")) }));
+  app.post("/admin/replay/:emailId", auth, async (c) => c.json({ requeued: await replay(ctx, c.req.param("emailId"), c.req.query("target")) }));
 
   /** Dev injector: POST a raw .eml body; runs the normal inbound pipeline (no network). */
   app.post("/dev/inbound", auth, async (c) => {

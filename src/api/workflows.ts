@@ -40,12 +40,12 @@ export function workflowRoutes(ctx: Ctx): Hono<AuthVars> {
     return c.json({ workflow: wf.name, matched: outcome!.matched, dry_run: true, results: outcome!.results });
   });
 
-  app.get("/v1/workflow-runs", auth, (c) => {
+  app.get("/v1/workflow-runs", auth, async (c) => {
     const eng = engine();
     if (!eng) return apiError(503, "workflows_not_loaded", "Workflow engine is not loaded");
     const workflow = c.req.query("workflow");
     const limit = Number(c.req.query("limit") ?? 50) || 50;
-    return c.json({ object: "list", data: eng.runs(workflow, limit) });
+    return c.json({ object: "list", data: await eng.runs(workflow, limit) });
   });
   return app;
 }

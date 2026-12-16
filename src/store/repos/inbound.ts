@@ -64,3 +64,48 @@ export async function linkMailbox(db: Db, emailId: string, mailboxId: string): P
     mailboxId,
   ]);
 }
+
+/** The inbound fields the `email.received` payload builder (src/inbound/payload.ts) needs,
+ *  with the JSON columns parsed and booleans/timestamps normalized at this read site
+ *  (sqlite returns 0/1 + strings, pg true/false + Dates). */
+export interface InboundPayloadRow {
+  id: string;
+  message_id: string | null;
+  from_addr: string;
+  to: string[];
+  cc: string[];
+  received_for: string[];
+  subject: string | null;
+  text: string | null;
+  html: string | null;
+  text_truncated: boolean;
+  verdicts: Record<string, string> | null;
+  received_at: string;
+}
+
+export async function inboundPayloadRow(db: Db, id: string): Promise<InboundPayloadRow | undefined> {
+  const r = await db.one(
+    "SELECT id, message_id, from_addr, to_json, cc_json, received_for_json, subject, text, html, text_truncated, verdicts_json, received_at FROM inbound WHERE id = $1",
+    [id],
+  );
+  if (!r) return undefined;
+  const json = <T>(v: unknown, fallback: T): T => {
+    if (v === null || v === undefined) return fallback;
+    const parsed = typeof v === "string" ? (JSON.parse(v) as T) : (v as T);
+    return parsed;
+  };
+  return {
+    id: r.id as string,
+    message_id: (r.message_id as string | null) ?? null,
+    from_addr: r.from_addr as string,
+    to: json<string[]>(r.to_json, []),
+    cc: json<string[]>(r.cc_json, []),
+    received_for: json<string[]>(r.received_for_json, []),
+    subject: (r.subject as string | null) ?? null,
+    text: (r.text as string | null) ?? null,
+    html: (r.html as string | null) ?? null,
+    text_truncated: r.text_truncated === true || r.text_truncated === 1,
+    verdicts: r.verdicts_json === null || r.verdicts_json === undefined ? null : json<Record<string, string>>(r.verdicts_json, {}),
+    received_at: r.received_at instanceof Date ? r.received_at.toISOString() : (r.received_at as string),
+  };
+}

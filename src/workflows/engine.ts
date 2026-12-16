@@ -4,19 +4,9 @@ import { nowIso } from "../db.js";
 import { runActionWithRetry, type ExecImpl } from "./actions.js";
 import { matchesWhen } from "./match.js";
 import { recomputeProcessing } from "../recon/processing.js";
+import { dbx } from "../store/repos/dbx.js";
+import { insertWorkflowRun, listWorkflowRuns, type WorkflowRunRow } from "../store/repos/runs.js";
 import type { Workflow } from "./schema.js";
-
-export interface WorkflowRunRow {
-  id: number;
-  workflow: string;
-  event_id: string | null;
-  event_type: string;
-  action: string | null;
-  status: string;
-  attempts: number;
-  error: string | null;
-  ts: string;
-}
 
 export interface ActionOutcome {
   action: string;
@@ -35,7 +25,8 @@ export interface RunOutcome {
 
 /**
  * Rules engine: subscribes to the event bus, matches workflows, runs actions
- * with per-action retry/backoff and appends every action run to workflow_runs.
+ * with per-action retry/backoff and appends every action run to workflow_runs
+ * (via the runs repo on the async handle, recon P6).
  */
 export class WorkflowEngine {
   #stop?: () => void;
@@ -55,7 +46,7 @@ export class WorkflowEngine {
   }
 
   /** Start reacting to bus events. Returns the stop fn. */
- start(): () => void {
+  start(): () => void {
     this.stop();
     this.#stop = this.ctx.bus.on("*", (e) => {
       void this.handle(e, false);
@@ -96,27 +87,32 @@ export class WorkflowEngine {
         detail: result.detail,
       };
       results.push(outcome);
-      this.record(wf, event, action.type, result, attempts);
+      await this.record(wf, event, action.type, result, attempts);
     }
     return results;
   }
 
-  private record(wf: Workflow, event: EventRecord, action: string, result: { ok: boolean; dry?: boolean; error?: string }, attempts: number): void {
+  private async record(wf: Workflow, event: EventRecord, action: string, result: { ok: boolean; dry?: boolean; error?: string }, attempts: number): Promise<void> {
     const status = result.dry ? "dry-run" : result.ok ? "ok" : "failed";
     try {
-      this.ctx.db
-        .prepare("INSERT INTO workflow_runs (workflow, event_id, event_type, action, status, attempts, error, ts) VALUES (?,?,?,?,?,?,?,?)")
-        .run(wf.name, event.id, event.type, action, status, attempts, result.error ?? null, nowIso());
+      await insertWorkflowRun(dbx(this.ctx), {
+        workflow: wf.name,
+        event_id: event.id,
+        event_type: event.type,
+        action,
+        status,
+        attempts,
+        error: result.error ?? null,
+        ts: nowIso(),
+      });
     } catch (e) {
       this.ctx.log("workflow_runs insert failed", { workflow: wf.name, error: e instanceof Error ? e.message : String(e) });
     }
-    if (event.email_id) recomputeProcessing(this.ctx, event.email_id);
+    if (event.email_id) await recomputeProcessing(this.ctx, event.email_id);
   }
 
-  runs(workflow?: string, limit = 50): WorkflowRunRow[] {
-    const rows = this.ctx.db
-      .prepare(`SELECT * FROM workflow_runs ${workflow ? "WHERE workflow = ?" : ""} ORDER BY id DESC LIMIT ?`)
-      .all(...(workflow ? [workflow] : []), Math.min(limit, 500)) as unknown as WorkflowRunRow[];
-    return rows;
+  /** Newest-first page of runs (GET /v1/workflow-runs), ids/ts normalized per repo. */
+  async runs(workflow?: string, limit = 50): Promise<WorkflowRunRow[]> {
+    return listWorkflowRuns(dbx(this.ctx), workflow, Math.min(limit, 500));
   }
 }

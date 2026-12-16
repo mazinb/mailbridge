@@ -1,10 +1,10 @@
 import type { Ctx } from "../context.js";
 import { nowIso } from "../db.js";
+import { dbx } from "../store/repos/dbx.js";
+import { deliveryStatesForEmail } from "../store/repos/deliveries.js";
+import { workflowRunsForEmail } from "../store/repos/runs.js";
 
 export type ProcessingStatus = "pending" | "processed" | "error" | "unprocessed" | "skipped";
-
-interface WfRunRow { status: string; error: string | null }
-interface DeliveryStateRow { status: string; last_error: string | null }
 
 /**
  * Recompute the inbound.processing_status of one message from its workflow runs
@@ -15,30 +15,31 @@ interface DeliveryStateRow { status: string; last_error: string | null }
  *   any ok run / ok delivery       -> processed
  *   nothing matched at all         -> unprocessed
  * Idempotent and cheap: safe to call from every lifecycle hook (end of ingest,
- * after each workflow_runs insert, when a delivery settles).
+ * after each workflow_runs insert, when a delivery settles). This is the SINGLE
+ * writer of inbound.processing_status/processing_error/processed_at — later
+ * features (T12 rules engine) must call it, never duplicate the logic. All
+ * reads/writes go through the async handle (dbx; recon P6).
  */
-export function recomputeProcessing(ctx: Ctx, emailId: string): void {
-  const row = ctx.db.prepare("SELECT status FROM inbound WHERE id = ?").get(emailId) as { status: string } | undefined;
+export async function recomputeProcessing(ctx: Ctx, emailId: string): Promise<void> {
+  const db = dbx(ctx);
+  const row = (await db.one("SELECT status FROM inbound WHERE id = $1", [emailId])) as { status: string } | undefined;
   if (!row) return;
 
   if (row.status === "ignored" || row.status === "quarantined") {
-    setProcessing(ctx, emailId, "skipped");
+    await setProcessing(ctx, emailId, "skipped");
     return;
   }
 
-  const wfRuns = ctx.db
-    .prepare(
-      "SELECT w.status AS status, w.error AS error FROM workflow_runs w JOIN events e ON e.id = w.event_id WHERE e.email_id = ? ORDER BY w.id",
-    )
-    .all(emailId) as unknown as WfRunRow[];
-  const deliveries = ctx.db
-    .prepare("SELECT status, last_error FROM deliveries WHERE email_id = ? ORDER BY id")
-    .all(emailId) as unknown as DeliveryStateRow[];
+  const wfRuns = await workflowRunsForEmail(db, emailId);
+  const deliveries = await deliveryStatesForEmail(db, emailId);
 
   // Per-user rule runs (T12). Table may not exist yet on a fresh DB.
   let ruleRuns: { status: string; detail: string | null }[] = [];
   try {
-    ruleRuns = ctx.db.prepare("SELECT status, detail FROM rule_runs WHERE email_id = ?").all(emailId) as { status: string; detail: string | null }[];
+    ruleRuns = (await db.query("SELECT status, detail FROM rule_runs WHERE email_id = $1", [emailId])) as {
+      status: string;
+      detail: string | null;
+    }[];
   } catch {
     ruleRuns = [];
   }
@@ -47,23 +48,24 @@ export function recomputeProcessing(ctx: Ctx, emailId: string): void {
   const wfFailed = wfRuns.find((r) => r.status === "failed");
   const deliveryFailed = deliveries.find((r) => r.status === "failed");
   if (wfFailed || deliveryFailed) {
-    setProcessing(ctx, emailId, "error", wfFailed?.error ?? deliveryFailed?.last_error ?? null);
+    await setProcessing(ctx, emailId, "error", wfFailed?.error ?? deliveryFailed?.last_error ?? null);
     return;
   }
   if (deliveries.some((r) => r.status === "pending")) {
-    setProcessing(ctx, emailId, "pending");
+    await setProcessing(ctx, emailId, "pending");
     return;
   }
   const ran = wfRuns.some((r) => r.status === "ok") || deliveries.some((r) => r.status === "ok");
   if (ran) {
-    setProcessing(ctx, emailId, "processed", null, nowIso());
+    await setProcessing(ctx, emailId, "processed", null, nowIso());
     return;
   }
-  setProcessing(ctx, emailId, "unprocessed");
+  await setProcessing(ctx, emailId, "unprocessed");
 }
 
-function setProcessing(ctx: Ctx, emailId: string, status: ProcessingStatus, error: string | null = null, processedAt: string | null = null): void {
-  ctx.db
-    .prepare("UPDATE inbound SET processing_status = ?, processing_error = ?, processed_at = COALESCE(?, processed_at) WHERE id = ?")
-    .run(status, error, processedAt, emailId);
+async function setProcessing(ctx: Ctx, emailId: string, status: ProcessingStatus, error: string | null = null, processedAt: string | null = null): Promise<void> {
+  await dbx(ctx).query(
+    "UPDATE inbound SET processing_status = $1, processing_error = $2, processed_at = COALESCE($3, processed_at) WHERE id = $4",
+    [status, error, processedAt, emailId],
+  );
 }

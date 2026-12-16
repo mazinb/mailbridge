@@ -1,14 +1,13 @@
 import type { Ctx } from "../context.js";
 import type { TargetConfig } from "../config.js";
+import { dbx } from "../store/repos/dbx.js";
+import { inboundPayloadRow } from "../store/repos/inbound.js";
+import { attachmentsForMessage } from "../store/repos/messages.js";
 
-interface InboundRow {
-  id: string; message_id: string | null; from_addr: string; to_json: string; cc_json: string; received_for_json: string;
-  subject: string | null; text: string | null; html: string | null; text_truncated: number; verdicts_json: string | null; received_at: string; created_at: string;
-}
-interface AttRow { id: string; filename: string; content_type: string; disposition: string | null; content_id: string | null; size: number; sha256: string; object_key: string }
-
+/** The attachment entries of the `email.received` payload / receiving API, with presigned
+ *  (and optionally inlined) object URLs. Reads via the messages repo (recon P6). */
 export async function attachmentsFor(ctx: Ctx, emailId: string, ttl: number, inlineMax = 0) {
-  const rows = ctx.db.prepare("SELECT * FROM attachments WHERE email_id = ? ORDER BY rowid").all(emailId) as unknown as AttRow[];
+  const rows = await attachmentsForMessage(dbx(ctx), emailId);
   return Promise.all(
     rows.map(async (a) => ({
       id: a.id,
@@ -26,7 +25,7 @@ export async function attachmentsFor(ctx: Ctx, emailId: string, ttl: number, inl
 
 /** Resend-shaped `email.received` event, plus additive fields (text, html, sha256, download_url, verdicts). */
 export async function buildReceivedPayload(ctx: Ctx, emailId: string, target?: TargetConfig) {
-  const row = ctx.db.prepare("SELECT * FROM inbound WHERE id = ?").get(emailId) as unknown as InboundRow | undefined;
+  const row = await inboundPayloadRow(dbx(ctx), emailId);
   if (!row) throw new Error("unknown email " + emailId);
   return {
     type: "email.received",
@@ -35,16 +34,16 @@ export async function buildReceivedPayload(ctx: Ctx, emailId: string, target?: T
       email_id: row.id,
       created_at: row.received_at,
       from: row.from_addr,
-      to: JSON.parse(row.to_json) as string[],
-      cc: JSON.parse(row.cc_json) as string[],
+      to: row.to,
+      cc: row.cc,
       bcc: [] as string[],
-      received_for: JSON.parse(row.received_for_json) as string[],
+      received_for: row.received_for,
       message_id: row.message_id,
       subject: row.subject ?? "",
       text: row.text ?? "",
       html: row.html ?? "",
-      text_truncated: row.text_truncated === 1,
-      verdicts: row.verdicts_json ? JSON.parse(row.verdicts_json) : null,
+      text_truncated: row.text_truncated,
+      verdicts: row.verdicts,
       attachments: await attachmentsFor(ctx, row.id, ctx.cfg.inbound.attachment_url_ttl_seconds, target?.inline_max_bytes ?? 0),
     },
   };

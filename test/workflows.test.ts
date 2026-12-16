@@ -12,6 +12,10 @@ import { loadWorkflows, parseWorkflow } from "../src/workflows/schema.js";
 import { isAllowedRecipient } from "../src/workflows/actions.js";
 import { LocalStore } from "../src/inbound/store.js";
 import { LogSender } from "../src/send/log.js";
+import { emitEvent } from "../src/events/store.js";
+import { insertInbound } from "../src/store/repos/inbound.js";
+import { PG_URL, pgStore } from "./pgstore.js";
+import type { Db } from "../src/store/db/types.js";
 
 const KEY = "mb_admin";
 const auth = { "content-type": "application/json", authorization: `Bearer ${KEY}` };
@@ -31,7 +35,7 @@ const EMAIL_EVENT: Omit<EventRecord, "id"> = {
   },
 };
 
-function makeCtx(env: NodeJS.ProcessEnv = {}, fetchImpl: typeof fetch = fetch, allowlist: string[] = []) {
+function makeCtx(env: NodeJS.ProcessEnv = {}, fetchImpl: typeof fetch = fetch, allowlist: string[] = [], dbx?: Db) {
   const envAll = { ADMIN_KEY: KEY, ...env };
   const cfg = parseConfig(
     `
@@ -46,6 +50,7 @@ workflows: { command_allowlist: ${JSON.stringify(allowlist)} }
   const ctx: Ctx = {
     cfg,
     db: openDb(":memory:"),
+    dbx,
     store: new LocalStore(mkdtempSync(join(tmpdir(), "mb-wf-")), "http://mb.test", "s"),
     sender: new LogSender(),
     bus: new EventBus(),
@@ -347,5 +352,78 @@ actions: [{ type: a2a, url_env: HERMES_A2A_URL, message: "m", dry_run: false }]`
     await new Promise((r) => setTimeout(r, 10));
     const runs = (await (await app.request("/v1/workflow-runs?workflow=hermes", { headers: { authorization: `Bearer ${KEY}` } })).json()) as { data: { workflow: string; status: string }[] };
     expect(runs.data[0]).toMatchObject({ workflow: "hermes", status: "ok" });
+  });
+});
+
+describe.skipIf(!PG_URL)("workflow runs on pg (recon P6)", () => {
+  it("engine.record persists workflow_runs via the repo and recompute flips inbound.processing_status from pg rows", async () => {
+    const pg = (await pgStore())!;
+    let code = 200;
+    const fetchImpl = (async () => new Response("{}", { status: code })) as unknown as typeof fetch;
+    const ctx = makeCtx({}, fetchImpl, [], pg.db);
+
+    const emailId = "eml_pg_wf";
+    const now = new Date().toISOString();
+    await insertInbound(pg.db, {
+      id: emailId,
+      s3_key: "raw/p6-wf",
+      message_id: null,
+      from_addr: "Bank <notify@bank.example>",
+      to: ["mazin@getzoro.com"],
+      cc: [],
+      received_for: ["mazin@getzoro.com"],
+      subject: "p6 wf",
+      text: "",
+      html: "",
+      text_truncated: false,
+      size: 2048,
+      verdicts: { spam: "PASS", virus: "PASS" },
+      status: "routed",
+      created_at: now,
+      received_at: now,
+      thread_key: "p6wf",
+    });
+
+    const eng = new WorkflowEngine(
+      ctx,
+      [wf(`name: pg-hook\non: [email.received]\nactions: [{ type: webhook, url: https://z.test/h, retries: 0 }]`)],
+    );
+
+    // ok run -> repo row in pg + recompute: processed (ok run, no deliveries)
+    const rec = (await emitEvent(ctx, "email.received", { emailId, source: "inbound", subject: "p6 wf", data: { to: ["mazin@getzoro.com"] } }))!;
+    const [outcome] = await eng.handle(rec, false);
+    expect(outcome!.results[0]).toMatchObject({ action: "webhook", ok: true, attempts: 1 });
+    const run = (await pg.db.one("SELECT workflow, event_id, status, attempts, error FROM workflow_runs"))!;
+    expect(run).toMatchObject({ workflow: "pg-hook", event_id: rec.id, status: "ok", attempts: 1, error: null });
+    const st = (await pg.db.one("SELECT processing_status, processing_error, processed_at FROM inbound WHERE id = $1", [emailId]))!;
+    expect(st.processing_status).toBe("processed");
+    expect(st.processing_error).toBeNull();
+    expect(st.processed_at).not.toBeNull();
+
+    // runs() read is normalized: pg timestamptz -> ISO string, identity id -> number
+    const listed = await eng.runs("pg-hook");
+    expect(listed).toHaveLength(1);
+    expect(typeof listed[0]!.id).toBe("number");
+    expect(typeof listed[0]!.ts).toBe("string");
+    expect(new Date(listed[0]!.ts).toISOString()).toBe(listed[0]!.ts);
+
+    // failed run on a second event flips the message to error with the run's error...
+    code = 500;
+    const rec2 = (await emitEvent(ctx, "email.received", { emailId, source: "inbound", subject: "p6 wf 2", data: { to: ["mazin@getzoro.com"] } }))!;
+    const [outcome2] = await eng.handle(rec2, false);
+    expect(outcome2!.results[0]).toMatchObject({ ok: false, error: "HTTP 500" });
+    const failed = (await pg.db.one("SELECT status, error FROM workflow_runs WHERE event_id = $1", [rec2.id]))!;
+    expect(failed).toMatchObject({ status: "failed", error: "HTTP 500" });
+    const errSt = (await pg.db.one("SELECT processing_status, processing_error FROM inbound WHERE id = $1", [emailId]))!;
+    expect(errSt.processing_status).toBe("error");
+    expect(errSt.processing_error).toBe("HTTP 500");
+
+    // ...and a dry-run run is recorded but is not activity: the error state stands
+    const [outcome3] = await eng.handle(rec2, true);
+    expect(outcome3!.results[0]).toMatchObject({ ok: true, dry: true });
+    const dry = (await pg.db.one("SELECT status FROM workflow_runs WHERE event_id = $1 AND status = 'dry-run'", [rec2.id]))!;
+    expect(dry.status).toBe("dry-run");
+    const still = (await pg.db.one("SELECT processing_status FROM inbound WHERE id = $1", [emailId]))!;
+    expect(still.processing_status).toBe("error");
   });
 });

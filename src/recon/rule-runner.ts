@@ -6,6 +6,7 @@ import { join } from "node:path";
 import type { Ctx } from "../context.js";
 import type { EventRecord } from "../events/bus.js";
 import { dbx } from "../store/repos/dbx.js";
+import { addEmailTag } from "../store/repos/tags.js";
 import { buildMime } from "../send/mime.js";
 import { ensureRulesSchema } from "./rules-schema.js";
 import { readSecretValue } from "./secrets.js";
@@ -87,7 +88,7 @@ async function runAction(ctx: Ctx, rule: Rule, msg: Msg, atts: Att[], a: RuleAct
     case "pdf_unlock": return unlockPdfs(ctx, rule, msg, atts, a.secret_id);
     case "parse": return { status: "stub", detail: "parse is a stub for now" };
     case "label":
-      await dbx(ctx).query("INSERT INTO email_tags (email_id, tag, created_at) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING", [msg.id, a.tag, new Date().toISOString()]);
+      await addEmailTag(dbx(ctx), msg.id, a.tag, new Date().toISOString());
       return { status: "ok", detail: "labelled " + a.tag };
     case "webhook": {
       try {
