@@ -82,6 +82,69 @@ components:
         name: { type: string }
         message: { type: string }
 paths:
+  /v1/rules:
+    get:
+      tags: [recon-rules]
+      summary: List workflow rules (own; admin sees all). Optional ?mailbox_id=
+      responses: { '200': { description: '{data:[Rule]}' } }
+    post:
+      tags: [recon-rules]
+      summary: Create a rule {name, mailbox_id?, enabled?, priority?, match:{from?, subject_contains?, has_attachment?, has_pdf?}, actions:[{type: pdf_unlock|parse|webhook|forward|label, ...}]}
+      responses: { '201': { description: Rule }, '422': { description: validation error } }
+  /v1/rules/{id}:
+    get:
+      tags: [recon-rules]
+      summary: Get a rule
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses: { '200': { description: Rule }, '404': { description: not found / not yours } }
+    patch:
+      tags: [recon-rules]
+      summary: Update a rule
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses: { '200': { description: Rule } }
+    delete:
+      tags: [recon-rules]
+      summary: Delete (soft) a rule
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses: { '200': { description: '{ok:true}' } }
+  /v1/rules/{id}/test:
+    post:
+      tags: [recon-rules]
+      summary: Run the caller's rules against a message {message_id}
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses: { '200': { description: '{ran, runs}' } }
+  /v1/rule-runs:
+    get:
+      tags: [recon-rules]
+      summary: Workflow run history (own; admin all). Filters ?email_id= ?rule_id= ?limit=
+      responses: { '200': { description: '{data:[{id, rule_id, rule_name, email_id, subject, action, status: ok|error|stub, detail, ts}]}' } }
+  /v1/secrets:
+    get:
+      tags: [recon-secrets]
+      summary: List stored secrets (metadata only; values are never returned)
+      responses: { '200': { description: '{data:[{id, name, kind, created_at}]}' } }
+    post:
+      tags: [recon-secrets]
+      summary: Store a secret {name, value, kind?: pdf_password|generic}; encrypted with AES-256-GCM
+      responses: { '201': { description: '{id, name, kind, created_at}' }, '503': { description: secrets_disabled } }
+  /v1/secrets/{id}:
+    delete:
+      tags: [recon-secrets]
+      summary: Delete (soft) a secret
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses: { '200': { description: '{ok:true}' } }
+  /v1/messages/{id}/derived:
+    get:
+      tags: [recon-rules]
+      summary: Files produced by workflow actions (e.g. unlocked PDFs)
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses: { '200': { description: '{data:[{id, source_attachment_id, filename, size, sha256, kind}]}' } }
+  /v1/messages/{id}/derived/{did}:
+    get:
+      tags: [recon-rules]
+      summary: Download a derived file
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }, { name: did, in: path, required: true, schema: { type: string } }]
+      responses: { '200': { description: file bytes } }
   /auth/google:
     get:
       tags: [recon-auth]

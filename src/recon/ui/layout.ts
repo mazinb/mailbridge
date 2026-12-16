@@ -12,7 +12,7 @@ import { esc } from "./ui.js";
  * now rendered by the shell.
  */
 
-export type NavKey = "dashboard" | "mailboxes" | "none";
+export type NavKey = "dashboard" | "mailboxes" | "workflows" | "secrets" | "none";
 
 export interface ShellOpts {
   principal?: Principal;
@@ -279,6 +279,8 @@ body.auth { background: radial-gradient(1200px 600px at 50% -10%, #e6ebff 0%, #f
 const NAV: { key: NavKey; href: string; label: string; icon: string }[] = [
   { key: "dashboard", href: "/", label: "Dashboard", icon: "home" },
   { key: "mailboxes", href: "/mailboxes", label: "Mailboxes", icon: "inbox" },
+  { key: "workflows", href: "/workflows", label: "Workflows", icon: "flow" },
+  { key: "secrets", href: "/secrets", label: "PDF passwords", icon: "lock" },
 ];
 
 /** Logged-in shell. */
@@ -288,14 +290,10 @@ export function page(title: string, _headerExtra: string, mainHtml: string, opts
   const email = p?.email ?? "";
   const initial = (email[0] ?? "R").toUpperCase();
   const nav = NAV.map((i) => '<a href="' + i.href + '"' + (i.key === active ? ' class="on" aria-current="page"' : "") + ">" + i.label + "</a>").join("");
-  const soon =
-    '<span class="soon" title="Coming later">Workflows<small>soon</small></span><span class="soon" title="Coming later">PDF passwords<small>soon</small></span>';
   const tabs =
     NAV.map(
       (i) => '<a href="' + i.href + '"' + (i.key === active ? ' class="on" aria-current="page"' : "") + ">" + icon(i.icon) + "<span>" + i.label + "</span></a>",
-    ).join("") +
-    '<span class="soon" title="Coming later">' + icon("flow") + "<span>Workflows</span></span>" +
-    '<span class="soon" title="Coming later">' + icon("lock") + "<span>Passwords</span></span>";
+    ).join("");
   const who = p
     ? '<span class="who" title="' + esc(email) + '"><span class="avatar">' + esc(initial) + '</span><span class="em">' + esc(email) + "</span>" +
       (p.isAdmin ? '<span class="pill-admin">Admin</span>' : "") + "</span>"
@@ -307,7 +305,7 @@ export function page(title: string, _headerExtra: string, mainHtml: string, opts
 <script src="/ui/static/htmx.min.js"></script>
 <style>${CSS}</style></head><body>
 <header class="top"><div class="top-in"><a class="brand" href="/"><span class="logo">${ICON.mail}</span>recon</a>
-<nav class="nav" aria-label="Primary">${nav}${soon}</nav>
+<nav class="nav" aria-label="Primary">${nav}</nav>
 <div class="acct">${who}<form method="post" action="/auth/logout"><button class="btn sm">Sign out</button></form></div></div></header>
 ${mainHtml}
 <nav class="tabs" aria-label="Primary">${tabs}</nav>

@@ -35,6 +35,15 @@ export function recomputeProcessing(ctx: Ctx, emailId: string): void {
     .prepare("SELECT status, last_error FROM deliveries WHERE email_id = ? ORDER BY id")
     .all(emailId) as unknown as DeliveryStateRow[];
 
+  // Per-user rule runs (T12). Table may not exist yet on a fresh DB.
+  let ruleRuns: { status: string; detail: string | null }[] = [];
+  try {
+    ruleRuns = ctx.db.prepare("SELECT status, detail FROM rule_runs WHERE email_id = ?").all(emailId) as { status: string; detail: string | null }[];
+  } catch {
+    ruleRuns = [];
+  }
+  for (const r of ruleRuns) wfRuns.push({ status: r.status === "error" ? "failed" : "ok", error: r.status === "error" ? r.detail : null });
+
   const wfFailed = wfRuns.find((r) => r.status === "failed");
   const deliveryFailed = deliveries.find((r) => r.status === "failed");
   if (wfFailed || deliveryFailed) {
