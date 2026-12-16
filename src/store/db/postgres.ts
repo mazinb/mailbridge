@@ -9,6 +9,8 @@ type Sql = postgres.Sql | postgres.TransactionSql;
  * rolls back when fn throws; the handle it hands fn is a transaction-scoped Db.
  */
 export class PostgresDb implements Db {
+  readonly flavor = "postgres" as const;
+
   private readonly sql: Sql;
   private readonly owns: boolean;
 

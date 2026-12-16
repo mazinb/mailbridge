@@ -4,9 +4,9 @@ import type { MiddlewareHandler } from "hono";
 import { getCookie } from "hono/cookie";
 import type { Ctx } from "../context.js";
 import { apiError } from "../auth.js";
-import { attachmentsForMessage, getMessage, markRead, softDelete } from "../messages.js";
-import { ftsQuery, type MessageRow } from "../messages.js";
-import { mailboxIdsFor, mailboxVisible, messageVisible, scopeSql } from "../recon/scope.js";
+import { dbx } from "../store/repos/dbx.js";
+import * as messages from "../store/repos/messages.js";
+import { mailboxVisible, scopeSql } from "../recon/scope.js";
 import {
   principalFromBearerKey,
   principalFromCookie,
@@ -22,23 +22,24 @@ function safeEq(a: string, b: string): boolean {
 }
 
 /** Project a message row into its API shape (`full` adds body + attachments). */
-export function publicMessage(ctx: Ctx, id: string, full: boolean): Record<string, unknown> | undefined {
-  const m = getMessage(ctx, id);
+export async function publicMessage(ctx: Ctx, id: string, full: boolean): Promise<Record<string, unknown> | undefined> {
+  const db = dbx(ctx);
+  const m = await messages.getMessage(db, id);
   if (!m) return undefined;
   const base: Record<string, unknown> = {
     object: "message",
     id: m.id,
     message_id: m.message_id,
     from: m.from_addr,
-    to: JSON.parse(m.to_json),
-    cc: JSON.parse(m.cc_json),
+    to: m.to_json,
+    cc: m.cc_json,
     subject: m.subject,
     status: m.status,
     thread_key: m.thread_key,
     read: !!m.read_at,
     read_at: m.read_at,
     deleted_at: m.deleted_at,
-    mailbox_ids: mailboxIdsFor(ctx, id),
+    mailbox_ids: await messages.mailboxIdsFor(db, id),
     processing_status: m.processing_status,
     processing_error: m.processing_error,
     processed_at: m.processed_at,
@@ -51,7 +52,7 @@ export function publicMessage(ctx: Ctx, id: string, full: boolean): Record<strin
   if (full) {
     base.text = m.text;
     base.html = m.html;
-    base.attachments = attachmentsForMessage(ctx, id).map((a) => ({
+    base.attachments = (await messages.attachmentsForMessage(db, id)).map((a) => ({
       object: "attachment",
       id: a.id,
       filename: a.filename,
@@ -96,13 +97,18 @@ function requireMessagePrincipal(ctx: Ctx): MiddlewareHandler<PrincipalVars> {
  * scopeSql(principal): users see only mail linked to their own active
  * mailboxes; admins/system see everything plus `?scope=unclaimed`. Legacy
  * admin-key behavior (shape, filters, pagination) is unchanged.
+ *
+ * Since recon P4 the queries run through the message repository on the async
+ * data layer (ctx.dbx); the sync helpers in src/messages.ts remain for the
+ * legacy /ui until that cutover.
  */
 export function messagesRoutes(ctx: Ctx): Hono<PrincipalVars> {
   const app = new Hono<PrincipalVars>();
   const auth = requireMessagePrincipal(ctx);
 
-  const listHandler = (c: Context<PrincipalVars>, fixedMailboxId?: string) => {
+  const listHandler = async (c: Context<PrincipalVars>, fixedMailboxId?: string) => {
     const p = c.get("principal");
+    const db = dbx(ctx);
     const mailboxId = fixedMailboxId ?? c.req.query("mailbox_id") ?? undefined;
     if (fixedMailboxId && !mailboxVisible(ctx, p, fixedMailboxId)) {
       return apiError(404, "not_found", "Mailbox not found");
@@ -115,40 +121,22 @@ export function messagesRoutes(ctx: Ctx): Hono<PrincipalVars> {
     const includeDeleted = c.req.query("deleted") === "1";
     const processingStatus = c.req.query("processing_status") ?? undefined;
 
-    const where = ["deleted_at IS NULL"];
-    const params: (string | number)[] = [];
-    const match = ftsQuery(q ?? "");
-    let join = "";
-    if (match) {
-      join = "JOIN (SELECT rowid FROM inbound_fts WHERE inbound_fts MATCH ?) f ON f.rowid = m.rowid";
-      params.push(match);
-    }
-    if (unreadOnly) where.push("read_at IS NULL");
-    if (processingStatus) {
-      where.push("processing_status = ?");
-      params.push(processingStatus);
-    }
     const scope = scopeSql(p, "m", c.req.query("scope") ?? undefined);
-    if (scope.sql) {
-      where.push(scope.sql);
-      params.push(...scope.params);
-    }
-    if (mailboxId) {
-      where.push("EXISTS (SELECT 1 FROM message_mailboxes mm3 WHERE mm3.email_id = m.id AND mm3.mailbox_id = ?)");
-      params.push(mailboxId);
-    }
-    const whereSql = `WHERE ${where.join(" AND ")}`;
-    const total = (ctx.db.prepare(`SELECT COUNT(*) AS n FROM inbound m ${join} ${whereSql}`).get(...params) as { n: number }).n;
-    const rows = ctx.db
-      .prepare(
-        `SELECT id FROM inbound m ${join} ${whereSql} ORDER BY (read_at IS NULL) DESC, received_at DESC, m.rowid DESC LIMIT ? OFFSET ?`,
+    const { ids, total } = await messages.listMessageRefs(
+      db,
+      { q, unreadOnly, processingStatus, scope, mailboxId },
+      limit,
+      (page - 1) * limit,
+    );
+    const rows = await Promise.all(ids.map((id) => messages.getMessage(db, id)));
+    const data = (
+      await Promise.all(
+        rows
+          .filter((m): m is messages.MessageRow => !!m)
+          .filter((m) => includeDeleted || !m.deleted_at)
+          .map((m) => publicMessage(ctx, m.id, false)),
       )
-      .all(...params, limit, (page - 1) * limit) as { id: string }[];
-    const data = rows
-      .map((r) => getMessage(ctx, r.id))
-      .filter((m): m is MessageRow => !!m)
-      .filter((m) => includeDeleted || !m.deleted_at)
-      .map((m) => publicMessage(ctx, m.id, false)!);
+    ).filter((m): m is Record<string, unknown> => !!m);
     const pages = Math.max(1, Math.ceil(total / limit));
     return c.json({
       object: "list",
@@ -165,30 +153,32 @@ export function messagesRoutes(ctx: Ctx): Hono<PrincipalVars> {
   // Alias with the mailbox fixed; the mailbox itself must be in scope (404 otherwise).
   app.get("/v1/mailboxes/:id/messages", auth, (c) => listHandler(c, c.req.param("id")));
 
-  app.get("/v1/messages/:id", auth, (c) => {
+  app.get("/v1/messages/:id", auth, async (c) => {
     const p = c.get("principal");
     const id = c.req.param("id");
-    if (!messageVisible(ctx, p, id)) return apiError(404, "not_found", "Message not found");
-    return c.json(publicMessage(ctx, id, true));
+    if (!(await messages.messageVisible(dbx(ctx), id, scopeSql(p, "m")))) return apiError(404, "not_found", "Message not found");
+    return c.json(await publicMessage(ctx, id, true));
   });
 
-  app.post("/v1/messages/:id/read", auth, (c) => {
+  app.post("/v1/messages/:id/read", auth, async (c) => {
     const p = c.get("principal");
     const id = c.req.param("id");
-    if (!messageVisible(ctx, p, id)) return apiError(404, "not_found", "Message not found");
+    const db = dbx(ctx);
+    if (!(await messages.messageVisible(db, id, scopeSql(p, "m")))) return apiError(404, "not_found", "Message not found");
     const unread = c.req.query("unread") === "1" || c.req.query("read") === "0";
-    markRead(ctx, id, !unread);
-    const m = getMessage(ctx, id)!;
+    await messages.markRead(db, id, !unread);
+    const m = (await messages.getMessage(db, id))!;
     return c.json({ object: "message", id, read: !!m.read_at, read_at: m.read_at });
   });
 
   /** Soft delete: stamps deleted_at; the row stays queryable and recoverable in the DB. */
-  app.delete("/v1/messages/:id", auth, (c) => {
+  app.delete("/v1/messages/:id", auth, async (c) => {
     const p = c.get("principal");
     const id = c.req.param("id");
-    if (!messageVisible(ctx, p, id)) return apiError(404, "not_found", "Message not found");
-    const ok = softDelete(ctx, id);
-    return c.json({ object: "message", id, deleted: ok, deleted_at: getMessage(ctx, id)?.deleted_at ?? null });
+    const db = dbx(ctx);
+    if (!(await messages.messageVisible(db, id, scopeSql(p, "m")))) return apiError(404, "not_found", "Message not found");
+    const ok = await messages.softDelete(db, id);
+    return c.json({ object: "message", id, deleted: ok, deleted_at: (await messages.getMessage(db, id))?.deleted_at ?? null });
   });
 
   return app;

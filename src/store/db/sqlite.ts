@@ -3,6 +3,8 @@ import type { Db, Row } from "./types.js";
 
 /** Db adapter over the sync node:sqlite driver (same handle the app already uses). */
 export class SqliteDb implements Db {
+  readonly flavor = "sqlite" as const;
+
   constructor(private readonly s: DatabaseSync) {}
 
   async query(sql: string, params: readonly unknown[] = []): Promise<Row[]> {

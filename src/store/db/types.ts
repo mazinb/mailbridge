@@ -6,7 +6,11 @@
  */
 export type Row = Record<string, unknown>;
 
+/** Which SQL dialect a handle speaks; repositories branch on it (search, tie-breaks). */
+export type DbFlavor = "sqlite" | "postgres";
+
 export interface Db {
+  readonly flavor: DbFlavor;
   /** Run a statement, return every row (empty array for non-SELECTs without RETURNING). */
   query(sql: string, params?: readonly unknown[]): Promise<Row[]>;
   /** First row or undefined. */

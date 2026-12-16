@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, beforeAll, afterAll } from "vitest";
 import { createApp } from "../src/app.js";
 import { parseConfig } from "../src/config.js";
 import type { Ctx } from "../src/context.js";
@@ -13,11 +13,13 @@ import { LocalStore } from "../src/inbound/store.js";
 import { buildMime } from "../src/send/mime.js";
 import { LogSender } from "../src/send/log.js";
 import { SESSION_COOKIE } from "../src/recon/principal.js";
+import { PG_URL, copyAccounts, pgStore, type PgStore } from "./pgstore.js";
+import type { Db } from "../src/store/db/types.js";
 
 const DEV_KEY = "dev-secret-value";
 const sha256hex = (buf: Buffer | ArrayBuffer): string => createHash("sha256").update(buf as never).digest("hex");
 
-function makeCtx(env: NodeJS.ProcessEnv = { MAILBRIDGE_KEY_DEV: DEV_KEY }) {
+function makeCtx(env: NodeJS.ProcessEnv = { MAILBRIDGE_KEY_DEV: DEV_KEY }, dbx?: Db) {
   const cfg = parseConfig(
     `
 server: { base_url: "http://mb.test" }
@@ -38,6 +40,7 @@ recon:
   const ctx: Ctx = {
     cfg,
     db: openDb(":memory:"),
+    dbx,
     store: new LocalStore(mkdtempSync(join(tmpdir(), "mb-t08-")), "http://mb.test", "file-secret"),
     sender: new LogSender(),
     bus: new EventBus(),
@@ -236,6 +239,126 @@ describe("recon t08: scoped threads", () => {
       await app.request(`/v1/threads?mailbox_id=${userMbxId}`, { headers: authed(admin) }),
     )) as { data: { thread_key: string }[] };
     expect(byMbx.data.map((t) => t.thread_key)).toEqual(["t08 user thread"]);
+    // read state reflects in unread counts
+    await app.request(`/v1/messages/${other}/read`, { method: "POST", headers: authed(user) });
+    const after = (await json(await app.request("/v1/threads", { headers: authed(user) }))) as {
+      data: { unread: number }[];
+    };
+    expect(after.data[0].unread).toBe(0);
+  });
+});
+
+// Same scenarios against the postgres adapter (recon P4): attachments metadata +
+// bytes, raw, and thread grouping must behave identically on ctx.dbx = postgres.
+// Runs only with TEST_DATABASE_URL set (mailbridge_test); principals/claims stay
+// on the leg's sync sqlite auth store (copyAccounts mirrors users+mailboxes).
+describe("recon t08 on postgres (TEST_DATABASE_URL)", () => {
+  let pg: PgStore | null = null;
+  beforeAll(async () => {
+    pg = await pgStore();
+  });
+  afterAll(async () => {
+    await pg?.db.close();
+  });
+
+  it("serves attachment metadata + bytes and raw with scoped 404s, from pg rows", async () => {
+    const db = pg!.db;
+    const ctx = makeCtx({ MAILBRIDGE_KEY_DEV: DEV_KEY }, db);
+    const app = createApp(ctx);
+    const admin = await login(app, "mazin.biviji1@gmail.com");
+    const user = await login(app, "mazinbot26@gmail.com");
+    await claim(app, admin, "pgattbox");
+    await claim(app, user, "pgattuserbox");
+    await copyAccounts(db, ctx.db);
+    const emailId = await inject(ctx, "pgattbox@getzoro.com", "pg t08 att", true);
+    const otherId = await inject(ctx, "pgattuserbox@getzoro.com", "pg t08 other", true);
+
+    const detail = (await json(await app.request(`/v1/messages/${emailId}`, { headers: authed(admin) }))) as {
+      attachments: AttMeta[];
+    };
+    expect(detail.attachments).toHaveLength(1);
+    const att = detail.attachments[0];
+    expect(att.sha256).toBe(sha256hex(PDF));
+
+    const list = (await json(await app.request(`/v1/messages/${emailId}/attachments`, { headers: authed(admin) }))) as {
+      total: number;
+      data: AttMeta[];
+    };
+    expect(list.total).toBe(1);
+    expect(list.data[0].id).toBe(att.id);
+    expect(list.data[0]).toEqual(expect.not.objectContaining({ object_key: expect.anything() }));
+
+    const dl = await app.request(`/v1/messages/${emailId}/attachments/${att.id}`, { headers: authed(admin) });
+    expect(dl.status).toBe(200);
+    expect(dl.headers.get("content-disposition")).toContain("attachment");
+    const bytes = Buffer.from(await dl.arrayBuffer());
+    expect(sha256hex(bytes)).toBe(att.sha256);
+
+    // raw: original headers, byte-identical with the stored object (key from pg)
+    const raw = await app.request(`/v1/messages/${emailId}/raw`, { headers: authed(admin) });
+    expect(raw.status).toBe(200);
+    expect(raw.headers.get("content-type")).toContain("message/rfc822");
+    const text = Buffer.from(await raw.arrayBuffer()).toString("utf8");
+    expect(text).toContain("Subject: pg t08 att");
+    const row = await db.one("SELECT s3_key FROM inbound WHERE id = $1", [emailId]);
+    expect(text).toBe((await ctx.store.get(row!.s3_key as string)).toString("utf8"));
+
+    // cross-user 404s and foreign attachment ids, mirroring the sqlite leg
+    expect((await app.request(`/v1/messages/${emailId}/attachments`, { headers: authed(user) })).status).toBe(404);
+    expect((await app.request(`/v1/messages/${emailId}/attachments/${att.id}`, { headers: authed(user) })).status).toBe(404);
+    expect((await app.request(`/v1/messages/${emailId}/raw`, { headers: authed(user) })).status).toBe(404);
+    const otherAtt = ((await json(await app.request(`/v1/messages/${otherId}`, { headers: authed(user) }))) as {
+      attachments: AttMeta[];
+    }).attachments[0];
+    expect((await app.request(`/v1/messages/${emailId}/attachments/${otherAtt.id}`, { headers: authed(admin) })).status).toBe(404);
+    expect((await app.request(`/v1/messages/${emailId}/attachments/${att.id}`)).status).toBe(401);
+  });
+
+  it("groups threads by thread_key within scope with unread counts, from pg rows", async () => {
+    const db = pg!.db;
+    const ctx = makeCtx({ MAILBRIDGE_KEY_DEV: DEV_KEY }, db);
+    const app = createApp(ctx);
+    const admin = await login(app, "mazin.biviji1@gmail.com");
+    const user = await login(app, "mazinbot26@gmail.com");
+    await claim(app, admin, "pgthra");
+    await claim(app, user, "pgthrb");
+    await copyAccounts(db, ctx.db);
+    const m1 = await inject(ctx, "pgthra@getzoro.com", "pg t08 topic");
+    const m2 = await inject(ctx, "pgthra@getzoro.com", "Re: pg t08 topic");
+    const m3 = await inject(ctx, "pgthra@getzoro.com", "FWD: pg t08 topic"); // same normalized key
+    const other = await inject(ctx, "pgthrb@getzoro.com", "pg t08 user thread");
+
+    const adminThreads = (await json(await app.request("/v1/threads", { headers: authed(admin) }))) as {
+      total: number;
+      data: { thread_key: string; message_count: number; unread: number; subject: string | null }[];
+    };
+    const mine = adminThreads.data.find((t) => t.thread_key === "pg t08 topic");
+    expect(mine?.message_count).toBe(3);
+    expect(mine?.unread).toBe(3);
+    expect(mine?.subject).toBe("FWD: pg t08 topic"); // latest message's subject
+    expect(adminThreads.data.find((t) => t.thread_key === "pg t08 user thread")?.message_count).toBe(1);
+
+    // user scope: only their own thread
+    const userThreads = (await json(await app.request("/v1/threads", { headers: authed(user) }))) as {
+      data: { thread_key: string }[];
+    };
+    expect(userThreads.data.map((t) => t.thread_key)).toEqual(["pg t08 user thread"]);
+
+    // thread detail: scoped, oldest first, normalized key shared by re:/fwd: variants
+    const detail = (await json(
+      await app.request(`/v1/threads/${encodeURIComponent("pg t08 topic")}`, { headers: authed(admin) }),
+    )) as { object: string; thread_key: string; message_count: number; data: { id: string }[] };
+    expect(detail.object).toBe("thread");
+    expect(detail.message_count).toBe(3);
+    expect(detail.data.map((m) => m.id)).toEqual([m1, m2, m3]);
+
+    // stranger 404; unknown key 404; unauth 401
+    expect(
+      (await app.request(`/v1/threads/${encodeURIComponent("pg t08 topic")}`, { headers: authed(user) })).status,
+    ).toBe(404);
+    expect((await app.request("/v1/threads/no-such-thread", { headers: authed(admin) })).status).toBe(404);
+    expect((await app.request("/v1/threads")).status).toBe(401);
+
     // read state reflects in unread counts
     await app.request(`/v1/messages/${other}/read`, { method: "POST", headers: authed(user) });
     const after = (await json(await app.request("/v1/threads", { headers: authed(user) }))) as {

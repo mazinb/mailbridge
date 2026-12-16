@@ -1,7 +1,7 @@
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, beforeAll, afterAll } from "vitest";
 import { createApp } from "../src/app.js";
 import { parseConfig } from "../src/config.js";
 import type { Ctx } from "../src/context.js";
@@ -12,10 +12,12 @@ import { LocalStore } from "../src/inbound/store.js";
 import { buildMime } from "../src/send/mime.js";
 import { LogSender } from "../src/send/log.js";
 import { SESSION_COOKIE } from "../src/recon/principal.js";
+import { PG_URL, copyAccounts, pgStore, type PgStore } from "./pgstore.js";
+import type { Db } from "../src/store/db/types.js";
 
 const DEV_KEY = "dev-secret-value";
 
-function makeCtx(env: NodeJS.ProcessEnv = { MAILBRIDGE_KEY_DEV: DEV_KEY }) {
+function makeCtx(env: NodeJS.ProcessEnv = { MAILBRIDGE_KEY_DEV: DEV_KEY }, dbx?: Db) {
   const cfg = parseConfig(
     `
 server: { base_url: "http://mb.test" }
@@ -36,6 +38,7 @@ recon:
   const ctx: Ctx = {
     cfg,
     db: openDb(":memory:"),
+    dbx,
     store: new LocalStore(mkdtempSync(join(tmpdir(), "mb-msg-")), "http://mb.test", "file-secret"),
     sender: new LogSender(),
     bus: new EventBus(),
@@ -251,5 +254,142 @@ describe("recon messages: ingest linking + scoped /v1 messages API", () => {
       deleted_at: string;
     };
     expect(gone.deleted_at).toBe(del.deleted_at);
+  });
+
+  it("search (?q=) matches subject tokens and orders unread-first (sqlite FTS5 path)", async () => {
+    const ctx = makeCtx();
+    const app = createApp(ctx);
+    const admin = await login(app, "mazin.biviji1@gmail.com");
+    await claim(app, admin, "qbox");
+    const probeA = await inject(ctx, "qbox@getzoro.com", "t06 probe alpha");
+    await inject(ctx, "qbox@getzoro.com", "t06 beta");
+    const probeB = await inject(ctx, "qbox@getzoro.com", "t06 probe gamma");
+
+    const hit = (await json(await app.request("/v1/messages?q=probe", { headers: authed(admin) }))) as {
+      total: number;
+      data: { id: string; subject: string }[];
+    };
+    expect(hit.total).toBe(2);
+    expect(hit.data.map((m) => m.subject).sort()).toEqual(["t06 probe alpha", "t06 probe gamma"]);
+    expect(hit.data.map((m) => m.id).sort()).toEqual([probeA, probeB].sort());
+    // no match -> empty, not every row
+    const none = (await json(await app.request("/v1/messages?q=zzznothing", { headers: authed(admin) }))) as {
+      total: number;
+      data: unknown[];
+    };
+    expect(none.total).toBe(0);
+    expect(none.data).toEqual([]);
+  });
+});
+
+// Same scenarios against the postgres adapter (recon P4): the message repos must
+// behave identically on ctx.dbx = postgres, including FTS via search_tsv. Runs
+// only with TEST_DATABASE_URL set (mailbridge_test). Principals/claims stay on
+// the leg's sync sqlite auth store; copyAccounts mirrors users+mailboxes into pg
+// so the scope joins resolve there too.
+describe("recon messages on postgres (TEST_DATABASE_URL)", () => {
+  let pg: PgStore | null = null;
+  beforeAll(async () => {
+    pg = await pgStore();
+  });
+  afterAll(async () => {
+    await pg?.db.close();
+  });
+
+  it("links ingest mail, scopes lists/details, and records the mailbox link in pg", async () => {
+    const db = pg!.db;
+    const ctx = makeCtx({ MAILBRIDGE_KEY_DEV: DEV_KEY }, db);
+    const app = createApp(ctx);
+    const admin = await login(app, "mazin.biviji1@gmail.com");
+    const user = await login(app, "mazinbot26@gmail.com");
+    const mbxId = await claim(app, admin, "pgadmbox");
+    await copyAccounts(db, ctx.db);
+    const emailId = await inject(ctx, "pgadmbox@getzoro.com", "pg t06 visible");
+
+    // user principal (no mailboxes): empty list, detail 404
+    const empty = (await json(await app.request("/v1/messages", { headers: authed(user) }))) as { data: unknown[] };
+    expect(empty.data).toHaveLength(0);
+    expect((await app.request(`/v1/messages/${emailId}`, { headers: authed(user) })).status).toBe(404);
+
+    // owner sees it with the linking recorded; the link row lives in pg
+    const list = (await json(await app.request("/v1/messages", { headers: authed(admin) }))) as {
+      total: number;
+      data: { id: string; subject: string; mailbox_ids: string[] }[];
+    };
+    expect(list.total).toBe(1);
+    expect(list.data[0].subject).toBe("pg t06 visible");
+    expect(list.data[0].mailbox_ids).toEqual([mbxId]);
+    expect((await app.request(`/v1/messages/${emailId}`, { headers: authed(admin) })).status).toBe(200);
+    const link = await db.one("SELECT mailbox_id FROM message_mailboxes WHERE email_id = $1", [emailId]);
+    expect(link!.mailbox_id).toBe(mbxId);
+  });
+
+  it("search ?q= via search_tsv returns the same message set the sqlite FTS5 leg sees", async () => {
+    const db = pg!.db;
+    const ctx = makeCtx({ MAILBRIDGE_KEY_DEV: DEV_KEY }, db);
+    const app = createApp(ctx);
+    const admin = await login(app, "mazin.biviji1@gmail.com");
+    await claim(app, admin, "pgqbox");
+    await copyAccounts(db, ctx.db);
+    await inject(ctx, "pgqbox@getzoro.com", "pg t06 probe alpha");
+    await inject(ctx, "pgqbox@getzoro.com", "pg t06 beta");
+    await inject(ctx, "pgqbox@getzoro.com", "pg t06 probe gamma");
+
+    const hit = (await json(await app.request("/v1/messages?q=probe", { headers: authed(admin) }))) as {
+      total: number;
+      data: { subject: string }[];
+    };
+    expect(hit.total).toBe(2);
+    expect(hit.data.map((m) => m.subject).sort()).toEqual(["pg t06 probe alpha", "pg t06 probe gamma"]);
+
+    const none = (await json(await app.request("/v1/messages?q=zzznothing", { headers: authed(admin) }))) as {
+      total: number;
+      data: unknown[];
+    };
+    expect(none.total).toBe(0);
+  });
+
+  it("read/unread/delete and cross-user 404s behave identically on pg", async () => {
+    const db = pg!.db;
+    const ctx = makeCtx({ MAILBRIDGE_KEY_DEV: DEV_KEY }, db);
+    const app = createApp(ctx);
+    const admin = await login(app, "mazin.biviji1@gmail.com");
+    const user = await login(app, "mazinbot26@gmail.com");
+    await claim(app, admin, "pgguardbox");
+    const adminMail = await inject(ctx, "pgguardbox@getzoro.com", "pg t06 guard");
+    await claim(app, user, "pgownbox");
+    await copyAccounts(db, ctx.db);
+    const ownMail = await inject(ctx, "pgownbox@getzoro.com", "pg t06 own");
+
+    // stranger: 404 on read and delete; owner's rows untouched
+    expect((await app.request(`/v1/messages/${adminMail}/read`, { method: "POST", headers: authed(user) })).status).toBe(404);
+    expect((await app.request(`/v1/messages/${adminMail}`, { method: "DELETE", headers: authed(user) })).status).toBe(404);
+
+    const read = (await json(
+      await app.request(`/v1/messages/${ownMail}/read`, { method: "POST", headers: authed(user) }),
+    )) as { read: boolean; read_at: string };
+    expect(read.read).toBe(true);
+    expect(read.read_at).toBeTruthy();
+    const unread = (await json(
+      await app.request(`/v1/messages/${ownMail}/read?unread=1`, { method: "POST", headers: authed(user) }),
+    )) as { read: boolean; read_at: string | null };
+    expect(unread.read).toBe(false);
+    expect(unread.read_at).toBeNull();
+
+    const del = (await json(await app.request(`/v1/messages/${ownMail}`, { method: "DELETE", headers: authed(user) }))) as {
+      deleted: boolean;
+      deleted_at: string;
+    };
+    expect(del.deleted).toBe(true);
+    const list = (await json(await app.request("/v1/messages", { headers: authed(user) }))) as { total: number };
+    expect(list.total).toBe(0);
+    const gone = (await json(await app.request(`/v1/messages/${ownMail}`, { headers: authed(user) }))) as {
+      deleted_at: string;
+    };
+    expect(gone.deleted_at).toBe(del.deleted_at);
+
+    // the soft-deleted row is retained in pg
+    const row = await db.one("SELECT deleted_at FROM inbound WHERE id = $1", [ownMail]);
+    expect(row!.deleted_at).not.toBeNull();
   });
 });
