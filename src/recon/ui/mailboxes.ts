@@ -5,6 +5,8 @@ import { getCookie } from "hono/cookie";
 import type { Ctx } from "../../context.js";
 import { claimMailbox, mailboxRow, releaseMailbox, reservedFor } from "../mailboxes.js";
 import { SESSION_COOKIE, principalFromCookie, type Principal } from "../principal.js";
+import { dbx } from "../../store/repos/dbx.js";
+import * as mailboxesRepo from "../../store/repos/mailboxes.js";
 import { emptyState, fmtWhen, icon } from "./layout.js";
 import { esc, page } from "./ui.js";
 
@@ -32,26 +34,11 @@ const csrfOk = (ctx: Ctx, rawSession: string | undefined, presented: unknown): b
   return expected.length === given.length && timingSafeEqual(expected, given);
 };
 
-type MailboxListRow = { id: string; address: string; display_name: string | null; created_at: string; message_count: number; owner?: string | null };
+type MailboxListRow = mailboxesRepo.MailboxListRow;
 
-const listMine = (ctx: Ctx, userId: string): MailboxListRow[] =>
-  ctx.db
-    .prepare(
-      `SELECT m.id, m.address, m.display_name, m.created_at,
-              (SELECT COUNT(*) FROM message_mailboxes mm WHERE mm.mailbox_id = m.id) AS message_count
-       FROM mailboxes m WHERE m.user_id = ? AND m.released_at IS NULL ORDER BY m.created_at, m.id`,
-    )
-    .all(userId) as unknown as MailboxListRow[];
+const listMine = (ctx: Ctx, userId: string): Promise<MailboxListRow[]> => mailboxesRepo.listOwnedWithCounts(dbx(ctx), userId);
 
-const listOthers = (ctx: Ctx, userId: string): MailboxListRow[] =>
-  ctx.db
-    .prepare(
-      `SELECT m.id, m.address, m.display_name, m.created_at, u.email AS owner,
-              (SELECT COUNT(*) FROM message_mailboxes mm WHERE mm.mailbox_id = m.id) AS message_count
-       FROM mailboxes m LEFT JOIN users u ON u.id = m.user_id
-       WHERE m.user_id <> ? AND m.released_at IS NULL ORDER BY m.address`,
-    )
-    .all(userId) as unknown as MailboxListRow[];
+const listOthers = (ctx: Ctx, userId: string): Promise<MailboxListRow[]> => mailboxesRepo.listOthersWithCounts(dbx(ctx), userId);
 
 const confirmAttr = (address: string): string =>
   `return confirm('Release ${address.replace(/'/g, "\\'")}? You can re-claim it yourself at any time; other users wait 30 days.')`;
@@ -150,17 +137,24 @@ export function mailboxesUiRoutes(ctx: Ctx): Hono {
     return p ? { principal: p, raw: cookie } : undefined;
   };
 
-  const render = (g: { principal: Principal; raw: string }, flash?: { kind: "ok" | "err"; text: string }): string => {
+  const render = async (g: { principal: Principal; raw: string }, flash?: { kind: "ok" | "err"; text: string }): Promise<string> => {
     const admin = g.principal.kind === "system" || g.principal.isAdmin;
     const uid = g.principal.userId ?? "";
-    const main = mailboxesMain(g.principal, listMine(ctx, uid), admin ? listOthers(ctx, uid) : [], csrfFor(ctx, g.raw), domain, flash);
+    const main = mailboxesMain(
+      g.principal,
+      await listMine(ctx, uid),
+      admin ? await listOthers(ctx, uid) : [],
+      csrfFor(ctx, g.raw),
+      domain,
+      flash,
+    );
     return page("Mailboxes", "", main, { principal: g.principal, active: "mailboxes" });
   };
 
   app.get("/mailboxes", async (c) => {
     const g = await gate(getCookie(c, SESSION_COOKIE));
     if (!g) return c.redirect("/login", 302);
-    return c.html(render(g));
+    return c.html(await render(g));
   });
 
   app.post("/mailboxes", async (c) => {
@@ -177,9 +171,9 @@ export function mailboxesUiRoutes(ctx: Ctx): Hono {
       body["display_name"],
     );
     if (!result.ok) {
-      return c.html(render(g, { kind: "err", text: `${result.message} (error: ${result.code})` }));
+      return c.html(await render(g, { kind: "err", text: `${result.message} (error: ${result.code})` }));
     }
-    return c.html(render(g, { kind: "ok", text: `Claimed ${result.view.address} — mail sent there is now yours.` }));
+    return c.html(await render(g, { kind: "ok", text: `Claimed ${result.view.address} — mail sent there is now yours.` }));
   });
 
   app.post("/mailboxes/:id/release", async (c) => {
@@ -195,7 +189,7 @@ export function mailboxesUiRoutes(ctx: Ctx): Hono {
     const already = row.released_at ? true : false;
     if (!already) await releaseMailbox(ctx, id);
     return c.html(
-      render(g, {
+      await render(g, {
         kind: "ok",
         text: `${already ? "Already released:" : "Released"} ${row.address}. You can re-claim it any time; other users wait 30 days.`,
       }),

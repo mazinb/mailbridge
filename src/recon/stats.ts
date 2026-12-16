@@ -3,6 +3,8 @@ import type { Ctx } from "../context.js";
 import { apiError } from "../auth.js";
 import { mailboxVisible, scopeSql } from "./scope.js";
 import { requirePrincipal, type Principal, type PrincipalVars } from "./principal.js";
+import { dbx } from "../store/repos/dbx.js";
+import * as stats from "../store/repos/stats.js";
 
 /**
  * GET /v1/stats?mailbox_id=&since= (RECON.md §3 Stats, T07).
@@ -17,6 +19,9 @@ import { requirePrincipal, type Principal, type PrincipalVars } from "./principa
  * reported separately and never part of total, so the dashboard identity
  * total = processed+error+unprocessed+pending always holds.
  * Soft-deleted messages are excluded, matching /v1/listMessages defaults.
+ *
+ * Since recon P9 every query runs through the stats repository on the shared
+ * data layer (ctx.dbx); this module only composes filters and folds rows.
  */
 export function statsRoutes(ctx: Ctx): Hono<PrincipalVars> {
   const app = new Hono<PrincipalVars>();
@@ -48,56 +53,15 @@ export function statsRoutes(ctx: Ctx): Hono<PrincipalVars> {
       return apiError(404, "not_found", "Mailbox not found");
     }
 
-    const scope = scopeSql(p, "m");
-    const where = ["m.deleted_at IS NULL"];
-    const params: (string | number)[] = [...scope.params];
-    if (scope.sql) where.push(scope.sql);
-    if (mailboxId) {
-      where.push("EXISTS (SELECT 1 FROM message_mailboxes mmx WHERE mmx.email_id = m.id AND mmx.mailbox_id = ?)");
-      params.push(mailboxId);
-    }
-    if (since) {
-      where.push("m.received_at >= ?");
-      params.push(since);
-    }
-    const whereSql = where.join(" AND ");
+    const db = dbx(ctx);
+    const filter = { scope: scopeSql(p, "m"), mailboxId, since };
 
-    const counts = fold(
-      ctx.db
-        .prepare(`SELECT m.processing_status AS s, COUNT(*) AS n FROM inbound m WHERE ${whereSql} GROUP BY m.processing_status`)
-        .all(...params) as { s: string | null; n: number }[],
-    );
+    const counts = fold(await stats.statusCounts(db, filter));
 
-    const last = ctx.db.prepare(`SELECT MAX(m.received_at) AS last_received_at FROM inbound m WHERE ${whereSql}`).get(...params) as {
-      last_received_at: string | null;
-    };
+    const last = await stats.lastReceivedAt(db, filter);
 
     // Per-mailbox breakdown over the mailboxes visible in this scope.
-    const mbWhere = ["mb.released_at IS NULL", "i.deleted_at IS NULL"];
-    const mbParams: (string | number)[] = [];
-    if (!isAdmin) {
-      mbWhere.push("mb.user_id = ?");
-      mbParams.push(p.userId ?? "");
-    }
-    if (mailboxId) {
-      mbWhere.push("mb.id = ?");
-      mbParams.push(mailboxId);
-    }
-    if (since) {
-      mbWhere.push("i.received_at >= ?");
-      mbParams.push(since);
-    }
-    const mbRows = ctx.db
-      .prepare(
-        `SELECT mb.id AS mailbox_id, mb.address AS address, i.processing_status AS s, COUNT(*) AS n
-           FROM mailboxes mb
-           JOIN message_mailboxes mm ON mm.mailbox_id = mb.id
-           JOIN inbound i ON i.id = mm.email_id
-          WHERE ${mbWhere.join(" AND ")}
-          GROUP BY mb.id, i.processing_status
-          ORDER BY mb.created_at, mb.id`,
-      )
-      .all(...mbParams) as { mailbox_id: string; address: string; s: string | null; n: number }[];
+    const mbRows = await stats.mailboxBreakdown(db, { admin: isAdmin, userId: p.userId, mailboxId, since });
 
     const byMailbox = new Map<string, { mailbox_id: string; address: string; total: number; processed: number; error: number; unprocessed: number; pending: number; skipped: number }>();
     for (const r of mbRows) {
@@ -115,17 +79,12 @@ export function statsRoutes(ctx: Ctx): Hono<PrincipalVars> {
       scope: isAdmin ? "global" : "user",
       total: actionableTotal(counts),
       ...counts,
-      last_received_at: last.last_received_at,
+      last_received_at: last,
       by_mailbox: [...byMailbox.values()],
     };
 
     if (isAdmin) {
-      const unclaimedScope = scopeSql(p, "m", "unclaimed");
-      const unclaimedWhere = ["m.deleted_at IS NULL", unclaimedScope.sql, ...(since ? ["m.received_at >= ?"] : [])].filter(Boolean);
-      const unclaimed = ctx.db
-        .prepare(`SELECT COUNT(*) AS n FROM inbound m WHERE ${unclaimedWhere.join(" AND ")}`)
-        .get(...unclaimedScope.params, ...(since ? [since] : [])) as { n: number };
-      body.unclaimed = unclaimed.n;
+      body.unclaimed = await stats.unclaimedCount(db, scopeSql(p, "m", "unclaimed"), since);
     }
 
     return c.json(body);

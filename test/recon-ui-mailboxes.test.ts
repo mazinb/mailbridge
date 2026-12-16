@@ -1,7 +1,7 @@
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, beforeAll, afterAll } from "vitest";
 import { createApp } from "../src/app.js";
 import { parseConfig } from "../src/config.js";
 import type { Ctx } from "../src/context.js";
@@ -10,11 +10,13 @@ import { EventBus } from "../src/events/bus.js";
 import { LocalStore } from "../src/inbound/store.js";
 import { LogSender } from "../src/send/log.js";
 import { SESSION_COOKIE } from "../src/recon/principal.js";
+import { PG_URL, pgStore, resetMailboxes, type PgStore } from "./pgstore.js";
+import type { Db } from "../src/store/db/types.js";
 
 // T10 — recon UI claim screen: GET /mailboxes, form claim POST, htmx live
 // availability, release-with-confirm, CSRF-protected POSTs.
 
-function makeCtx() {
+function makeCtx(env: NodeJS.ProcessEnv = {}, dbx?: Db) {
   const cfg = parseConfig(
     `
 server: { base_url: "http://mb.test" }
@@ -28,15 +30,16 @@ recon:
   allowed_signups: [mazinbot26@gmail.com, mazin.biviji1@gmail.com]
   admins: [mazin.biviji1@gmail.com]
 `,
-    { MAILBRIDGE_KEY_DEV: "dev-secret-value" },
+    { MAILBRIDGE_KEY_DEV: "dev-secret-value", ...env },
   );
   const ctx: Ctx = {
     cfg,
     db: openDb(":memory:"),
+    dbx,
     store: new LocalStore(mkdtempSync(join(tmpdir(), "mb-uibox-")), "http://mb.test", "file-secret"),
     sender: new LogSender(),
     bus: new EventBus(),
-    env: { MAILBRIDGE_KEY_DEV: "dev-secret-value" },
+    env: { MAILBRIDGE_KEY_DEV: "dev-secret-value", ...env },
     fetch,
     log: () => {},
   };
@@ -242,5 +245,50 @@ describe("recon ui: release POST /mailboxes/:id/release", () => {
     const pageHtml = await (await app.request("/mailboxes", { headers: authed(alice) })).text();
     const res = await app.request("/mailboxes/mbx_nope/release", form({ csrf: csrfOf(pageHtml) }, alice));
     expect(res.status).toBe(404);
+  });
+});
+
+// Claim screen against the postgres adapter (recon P9): the mine/others lists
+// and the release round-trip run on the mailbox repository over ctx.dbx.
+describe("recon ui claim screen on postgres (TEST_DATABASE_URL)", () => {
+  let pg: PgStore | null = null;
+  beforeAll(async () => {
+    pg = await pgStore();
+  });
+  afterAll(async () => {
+    await pg?.db.close();
+  });
+
+  it.skipIf(!PG_URL)("lists pg mailboxes with owner lens and releases through the CSRF form against pg", async () => {
+    const db = pg!.db;
+    const ctx = makeCtx({ MAILBRIDGE_KEY_DEV: "dev-secret-value" }, db);
+    const app = createApp(ctx);
+    await resetMailboxes(db);
+    const bob = await login(app, "mazinbot26@gmail.com");
+    const id = await claimViaApi(app, bob, "pguiboxA");
+
+    // owner list: the claimed pg mailbox with its (empty) message count + release form
+    const bobRes = await app.request("/mailboxes", { headers: authed(bob) });
+    const bobHtml = await bobRes.text();
+    expect(bobHtml).toContain("pguiboxa@getzoro.com");
+    expect(bobHtml).toContain(`/mailboxes/${id}/release`);
+    expect(csrfOf(bobHtml)).toBeTruthy();
+
+    // admin lens: another user's mailbox shows up with the owner email
+    const admin = await login(app, "mazin.biviji1@gmail.com");
+    const adminRes = await app.request("/mailboxes", { headers: authed(admin) });
+    const adminHtml = await adminRes.text();
+    expect(adminHtml).toContain("pguiboxa@getzoro.com");
+    expect(adminHtml).toContain("mazinbot26@gmail.com");
+
+    // release via the CSRF form, then the mailbox leaves the active lists
+    const rel = await app.request(`/mailboxes/${id}/release`, form({ csrf: csrfOf(bobHtml) }, bob));
+    expect(rel.status).toBe(200);
+    expect(await rel.text()).toContain("Released");
+    const row = await db.one("SELECT released_at FROM mailboxes WHERE id = $1", [id]);
+    expect(row?.released_at != null).toBe(true);
+    const afterRes = await app.request("/mailboxes", { headers: authed(bob) });
+    const afterHtml = await afterRes.text();
+    expect(afterHtml).not.toContain(`/mailboxes/${id}/release`);
   });
 });

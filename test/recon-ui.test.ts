@@ -1,7 +1,7 @@
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, beforeAll, afterAll } from "vitest";
 import { createApp } from "../src/app.js";
 import { parseConfig } from "../src/config.js";
 import type { Ctx } from "../src/context.js";
@@ -12,10 +12,12 @@ import { LocalStore } from "../src/inbound/store.js";
 import { buildMime } from "../src/send/mime.js";
 import { LogSender } from "../src/send/log.js";
 import { SESSION_COOKIE } from "../src/recon/principal.js";
+import { PG_URL, pgStore, resetMailboxes, type PgStore } from "./pgstore.js";
+import type { Db } from "../src/store/db/types.js";
 
 // T09 — recon UI: GET /login, GET / dashboard (cookie-gated), header actions.
 
-function makeCtx() {
+function makeCtx(env: NodeJS.ProcessEnv = {}, dbx?: Db) {
   const cfg = parseConfig(
     `
 server: { base_url: "http://mb.test" }
@@ -29,15 +31,16 @@ recon:
   allowed_signups: [mazinbot26@gmail.com, mazin.biviji1@gmail.com]
   admins: [mazin.biviji1@gmail.com]
 `,
-    { MAILBRIDGE_KEY_DEV: "dev-secret-value" },
+    { MAILBRIDGE_KEY_DEV: "dev-secret-value", ...env },
   );
   const ctx: Ctx = {
     cfg,
     db: openDb(":memory:"),
+    dbx,
     store: new LocalStore(mkdtempSync(join(tmpdir(), "mb-ui-")), "http://mb.test", "file-secret"),
     sender: new LogSender(),
     bus: new EventBus(),
-    env: { MAILBRIDGE_KEY_DEV: "dev-secret-value" },
+    env: { MAILBRIDGE_KEY_DEV: "dev-secret-value", ...env },
     fetch,
     log: () => {},
   };
@@ -213,5 +216,64 @@ describe("recon ui: sign-out round trip", () => {
     expect(out.status).toBe(302);
     expect(out.headers.get("location")).toBe("/login");
     expect((await app.request("/", { headers: authed(alice), redirect: "manual" })).status).toBe(302);
+  });
+});
+
+// Dashboard against the postgres adapter (recon P9): tiles, recent list and the
+// admin unclaimed link are computed by the stats repository over ctx.dbx.
+describe("recon dashboard on postgres (TEST_DATABASE_URL)", () => {
+  let pg: PgStore | null = null;
+  beforeAll(async () => {
+    pg = await pgStore();
+  });
+  afterAll(async () => {
+    await pg?.db.close();
+  });
+
+  it.skipIf(!PG_URL)("renders tiles, the recent list and the admin unclaimed switcher entry from pg rows", async () => {
+    const db = pg!.db;
+    const ctx = makeCtx({ MAILBRIDGE_KEY_DEV: "dev-secret-value" }, db);
+    const app = createApp(ctx);
+    await resetMailboxes(db);
+    const bob = await login(app, "mazinbot26@gmail.com");
+    const admin = await login(app, "mazin.biviji1@gmail.com");
+
+    const claimRes = await app.request("/v1/mailboxes", {
+      method: "POST",
+      headers: { "content-type": "application/json", ...authed(bob) },
+      body: JSON.stringify({ local_part: "pgdashA" }),
+    });
+    expect(claimRes.status).toBe(201);
+
+    const a = await inject(ctx, "pgdashA@getzoro.com", "pg dashboard alpha");
+    const b = await inject(ctx, "pgdashboardB@getzoro.com", "pg dashboard unlinked");
+    await db.one("UPDATE inbound SET processing_status = $1 WHERE id = $2", ["processed", a]);
+    await db.one("UPDATE inbound SET processing_status = $1 WHERE id = $2", ["error", b]);
+
+    // user view: own tile numbers (the errored row is unlinked -> not in user scope), recent list, no unclaimed entry
+    const userRes = await app.request("/", { headers: authed(bob) });
+    const userHtml = await userRes.text();
+    expect(userHtml).toContain('data-status="processed" data-count="1"');
+    expect(userHtml).toContain('data-status="error" data-count="0"');
+    expect(userHtml).toContain('data-status="unprocessed" data-count="0"');
+    expect(userHtml).toContain("pg dashboard alpha");
+    expect(userHtml).not.toContain("Unclaimed");
+    expect(userHtml).toContain("pgdasha@getzoro.com");
+
+    // mailbox focus through the ?mailbox= param narrows the tiles to that mailbox
+    const mbx = await db.one("SELECT id FROM mailboxes WHERE address = $1", ["pgdasha@getzoro.com"]);
+    const focusedRes = await app.request(`/?mailbox=${mbx!.id}`, { headers: authed(bob) });
+    const focused = await focusedRes.text();
+    expect(focused).toContain('data-status="error" data-count="0"'); // the error row belongs to the unlinked message
+    expect(focused).toContain("pg dashboard alpha");
+
+    // admin view: global tiles plus the Unclaimed switcher entry with a count and the owner lens
+    const adminRes = await app.request("/", { headers: authed(admin) });
+    const adminHtml = await adminRes.text();
+    expect(adminHtml).toContain('data-status="error" data-count="1"');
+    expect(adminHtml).toContain("Unclaimed");
+    expect(adminHtml).toMatch(/<strong>1<\/strong> unclaimed</);
+    expect(adminHtml).toContain("pgdasha@getzoro.com");
+    expect(adminHtml).toContain("mazinbot26@gmail.com"); // owner email in the switcher
   });
 });

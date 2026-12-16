@@ -1,7 +1,7 @@
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, beforeAll, afterAll } from "vitest";
 import { createApp } from "../src/app.js";
 import { parseConfig } from "../src/config.js";
 import type { Ctx } from "../src/context.js";
@@ -12,12 +12,14 @@ import { LocalStore } from "../src/inbound/store.js";
 import { buildMime } from "../src/send/mime.js";
 import { LogSender } from "../src/send/log.js";
 import { SESSION_COOKIE } from "../src/recon/principal.js";
+import { PG_URL, pgStore, resetMailboxes, type PgStore } from "./pgstore.js";
+import type { Db } from "../src/store/db/types.js";
 
 // T11 — recon UI mailbox + message views: scoped /mailboxes/:id list (search q,
 // status chips) and /messages/:id detail (sanitized HTML, attachments, rule
 // runs). Owner-or-admin else 404, same gate + scopeSql as the /v1 API.
 
-function makeCtx() {
+function makeCtx(env: NodeJS.ProcessEnv = {}, dbx?: Db) {
   const cfg = parseConfig(
     `
 server: { base_url: "http://mb.test" }
@@ -31,15 +33,16 @@ recon:
   allowed_signups: [mazinbot26@gmail.com, carol@example.com, mazin.biviji1@gmail.com]
   admins: [mazin.biviji1@gmail.com]
 `,
-    { MAILBRIDGE_KEY_DEV: "dev-secret-value" },
+    { MAILBRIDGE_KEY_DEV: "dev-secret-value", ...env },
   );
   const ctx: Ctx = {
     cfg,
     db: openDb(":memory:"),
+    dbx,
     store: new LocalStore(mkdtempSync(join(tmpdir(), "mb-uimsg-")), "http://mb.test", "file-secret"),
     sender: new LogSender(),
     bus: new EventBus(),
-    env: { MAILBRIDGE_KEY_DEV: "dev-secret-value" },
+    env: { MAILBRIDGE_KEY_DEV: "dev-secret-value", ...env },
     fetch,
     log: () => {},
   };
@@ -228,5 +231,83 @@ describe("recon ui: GET /messages/:id", () => {
     expect(body).toContain(`href="https://example.com"`); // safe scheme kept
     expect(body).toContain("alert(1)"); // script text flows through escaped, harmless
     expect(body).not.toMatch(/<script/i);
+  });
+});
+
+// Mailbox/message views against the postgres adapter (recon P9): the list runs
+// through repos/messages (pg branch: search_tsv @@ websearch_to_tsquery),
+// insertion-order tie-breaks on created_at, detail on repos.getMessage.
+describe("recon ui messages on postgres (TEST_DATABASE_URL)", () => {
+  let pg: PgStore | null = null;
+  beforeAll(async () => {
+    pg = await pgStore();
+  });
+  afterAll(async () => {
+    await pg?.db.close();
+  });
+
+  it.skipIf(!PG_URL)("lists pg mail, filters by pg full-text q and status chips, unread-first", async () => {
+    const db = pg!.db;
+    const ctx = makeCtx({ MAILBRIDGE_KEY_DEV: "dev-secret-value" }, db);
+    const app = createApp(ctx);
+    await resetMailboxes(db);
+    const pgui = await login(app, "mazinbot26@gmail.com");
+    const mbx = await claim(app, pgui, "pguimsgA");
+
+    const alpha = await inject(ctx, "pguimsga@getzoro.com", "pg t11 zebra uniquely");
+    const beta = await inject(ctx, "pguimsga@getzoro.com", "pg t11 plain");
+    await db.one("UPDATE inbound SET processing_status = $1, read_at = now() WHERE id = $2", ["processed", alpha]);
+
+    const listRes = await app.request(`/mailboxes/${mbx}`, { headers: authed(pgui) });
+    expect(listRes.status).toBe(200);
+    const list = await listRes.text();
+    expect(list).toContain("pg t11 zebra uniquely");
+    expect(list).toContain("pg t11 plain");
+
+    // full-text search through the pg tsvector branch
+    const searchRes = await app.request(`/mailboxes/${mbx}?q=zebra`, { headers: authed(pgui) });
+    const searched = await searchRes.text();
+    expect(searched).toContain("pg t11 zebra uniquely");
+    expect(searched).not.toContain("pg t11 plain");
+
+    // status chip filter (processed row was marked read -> unread-first no longer applies to it)
+    const statusRes = await app.request(`/mailboxes/${mbx}?status=processed`, { headers: authed(pgui) });
+    const statusHtml = await statusRes.text();
+    expect(statusHtml).toContain("pg t11 zebra uniquely");
+    expect(statusHtml).not.toContain("pg t11 plain");
+
+    // scope: a foreign principal gets 404, the owner's id is accepted
+    const carol = await login(app, "carol@example.com");
+    expect((await app.request(`/mailboxes/${mbx}`, { headers: authed(carol) })).status).toBe(404);
+
+    void beta;
+  });
+
+  it.skipIf(!PG_URL)("renders the pg message detail, raw view and thread view; foreign principal 404s", async () => {
+    const db = pg!.db;
+    const ctx = makeCtx({ MAILBRIDGE_KEY_DEV: "dev-secret-value" }, db);
+    const app = createApp(ctx);
+    const pgui = await login(app, "mazinbot26@gmail.com");
+
+    const id = await inject(ctx, "pguimsga@getzoro.com", "pg t11 detail view");
+
+    const detailRes = await app.request(`/messages/${id}`, { headers: authed(pgui) });
+    expect(detailRes.status).toBe(200);
+    const detail = await detailRes.text();
+    expect(detail).toContain("pg t11 detail view");
+    expect(detail).toContain("t@example.net"); // parsed From header
+
+    const rawRes = await app.request(`/messages/${id}/raw`, { headers: authed(pgui) });
+    expect(rawRes.status).toBe(200);
+    expect(await rawRes.text()).toContain("Subject: pg t11 detail view");
+
+    const threadRes = await app.request(`/messages/${id}/thread`, { headers: authed(pgui) });
+    expect(threadRes.status).toBe(200);
+    const threadHtml = await threadRes.text();
+    expect(threadHtml).toContain("pg t11 detail view");
+    expect(threadHtml).toContain("Thread"); // thread header chrome
+
+    const carol = await login(app, "carol@example.com");
+    expect((await app.request(`/messages/${id}`, { headers: authed(carol) })).status).toBe(404);
   });
 });

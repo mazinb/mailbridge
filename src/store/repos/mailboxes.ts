@@ -135,3 +135,71 @@ export async function mailboxOwnedBy(db: Db, id: string, userId: string): Promis
   const row = await db.one("SELECT 1 FROM mailboxes WHERE id = $1 AND user_id = $2", [id, userId]);
   return !!row;
 }
+
+/** The id of an ACTIVE mailbox, optionally constrained to one owner (UI focus checks). */
+export async function activeMailboxId(db: Db, id: string, userId: string | null): Promise<string | undefined> {
+  const row =
+    userId === null
+      ? await db.one("SELECT id FROM mailboxes WHERE id = $1 AND released_at IS NULL", [id])
+      : await db.one("SELECT id FROM mailboxes WHERE id = $1 AND user_id = $2 AND released_at IS NULL", [id, userId]);
+  return row?.id as string | undefined;
+}
+
+/** Mailbox-switcher entries: admins see every active mailbox with the owner email, users their own. */
+export async function switcherList(
+  db: Db,
+  admin: boolean,
+  userId: string,
+): Promise<{ id: string; address: string; owner: string | null }[]> {
+  const rows = admin
+    ? await db.query(
+        "SELECT mb.id, mb.address, u.email AS owner FROM mailboxes mb LEFT JOIN users u ON u.id = mb.user_id WHERE mb.released_at IS NULL ORDER BY mb.address",
+      )
+    : await db.query("SELECT id, address, NULL AS owner FROM mailboxes WHERE user_id = $1 AND released_at IS NULL ORDER BY created_at, id", [
+        userId,
+      ]);
+  return rows.map((r) => ({ id: r.id as string, address: r.address as string, owner: (r.owner as string | null) ?? null }));
+}
+
+export interface MailboxListRow {
+  id: string;
+  address: string;
+  display_name: string | null;
+  created_at: string;
+  message_count: number;
+  owner?: string | null;
+}
+
+/** The claim-screen "my mailboxes" table: oldest first, with received-mail counts. */
+export async function listOwnedWithCounts(db: Db, userId: string): Promise<MailboxListRow[]> {
+  const rows = await db.query(
+    `SELECT m.id, m.address, m.display_name, m.created_at,
+            (SELECT COUNT(*) FROM message_mailboxes mm WHERE mm.mailbox_id = m.id) AS message_count
+     FROM mailboxes m WHERE m.user_id = $1 AND m.released_at IS NULL ORDER BY m.created_at, m.id`,
+    [userId],
+  );
+  return rows.map(toListItem);
+}
+
+/** The claim-screen admin lens: every OTHER user's active mailboxes, alphabetically, with owners. */
+export async function listOthersWithCounts(db: Db, userId: string): Promise<MailboxListRow[]> {
+  const rows = await db.query(
+    `SELECT m.id, m.address, m.display_name, m.created_at, u.email AS owner,
+            (SELECT COUNT(*) FROM message_mailboxes mm WHERE mm.mailbox_id = m.id) AS message_count
+     FROM mailboxes m LEFT JOIN users u ON u.id = m.user_id
+     WHERE m.user_id <> $1 AND m.released_at IS NULL ORDER BY m.address`,
+    [userId],
+  );
+  return rows.map(toListItem);
+}
+
+function toListItem(r: Record<string, unknown>): MailboxListRow {
+  return {
+    id: r.id as string,
+    address: r.address as string,
+    display_name: (r.display_name as string | null) ?? null,
+    created_at: iso(r.created_at),
+    message_count: Number(r.message_count ?? 0),
+    owner: (r.owner as string | null) ?? undefined,
+  };
+}

@@ -62,6 +62,42 @@ export async function workflowRunsForEmail(db: Db, emailId: string): Promise<{ s
   return rows.map((r) => ({ status: r.status as string, error: (r.error as string | null) ?? null }));
 }
 
+/** Whether the legacy workflow_runs table exists yet (the UI hides the panel before it does). */
+export async function workflowRunsTableExists(db: Db): Promise<boolean> {
+  if (db.flavor === "postgres") {
+    const row = await db.one("SELECT to_regclass('workflow_runs') AS t");
+    return !!row && row.t != null;
+  }
+  const row = await db.one("SELECT 1 AS ok FROM sqlite_master WHERE type='table' AND name='workflow_runs'");
+  return !!row;
+}
+
+export interface WorkflowRunUiRow {
+  workflow: string;
+  action: string | null;
+  status: string;
+  attempts: number;
+  error: string | null;
+  ts: string;
+}
+
+/** Detail rows for the recon UI message view: this message's runs, newest first, capped. */
+export async function recentRunsForEmail(db: Db, emailId: string, limit: number): Promise<WorkflowRunUiRow[]> {
+  const rows = await db.query(
+    `SELECT wr.workflow, wr.action, wr.status, wr.attempts, wr.error, wr.ts FROM workflow_runs wr
+     JOIN events e ON e.id = wr.event_id WHERE e.email_id = $1 ORDER BY wr.id DESC LIMIT $2`,
+    [emailId, limit],
+  );
+  return rows.map((r) => ({
+    workflow: r.workflow as string,
+    action: (r.action as string | null) ?? null,
+    status: r.status as string,
+    attempts: Number(r.attempts),
+    error: (r.error as string | null) ?? null,
+    ts: r.ts instanceof Date ? (r.ts as Date).toISOString() : (r.ts as string),
+  }));
+}
+
 /** Normalize a driver row: id/attempts numbers, ts ISO on both stores. */
 function normalizeRun(r: Record<string, unknown>): WorkflowRunRow {
   return {

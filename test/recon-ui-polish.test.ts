@@ -2,7 +2,7 @@
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, beforeAll, afterAll } from "vitest";
 import { createApp } from "../src/app.js";
 import { parseConfig } from "../src/config.js";
 import type { Ctx } from "../src/context.js";
@@ -13,11 +13,13 @@ import { LocalStore } from "../src/inbound/store.js";
 import { buildMime } from "../src/send/mime.js";
 import { LogSender } from "../src/send/log.js";
 import { SESSION_COOKIE } from "../src/recon/principal.js";
+import { PG_URL, pgStore, resetMailboxes, type PgStore } from "./pgstore.js";
+import type { Db } from "../src/store/db/types.js";
 
 // feat/recon-ui — logged-in shell, admin lenses (all mailboxes, unclaimed),
 // raw view and thread view. Scoping stays owner-or-admin, else 404.
 
-function makeCtx() {
+function makeCtx(env: NodeJS.ProcessEnv = {}, dbx?: Db) {
   const cfg = parseConfig(
     `
 server: { base_url: "http://mb.test" }
@@ -31,15 +33,16 @@ recon:
   allowed_signups: [mazinbot26@gmail.com, carol@example.com, mazin.biviji1@gmail.com]
   admins: [mazin.biviji1@gmail.com]
 `,
-    { MAILBRIDGE_KEY_DEV: "dev-secret-value" },
+    { MAILBRIDGE_KEY_DEV: "dev-secret-value", ...env },
   );
   const ctx: Ctx = {
     cfg,
     db: openDb(":memory:"),
+    dbx,
     store: new LocalStore(mkdtempSync(join(tmpdir(), "mb-uipolish-")), "http://mb.test", "file-secret"),
     sender: new LogSender(),
     bus: new EventBus(),
-    env: { MAILBRIDGE_KEY_DEV: "dev-secret-value" },
+    env: { MAILBRIDGE_KEY_DEV: "dev-secret-value", ...env },
     fetch,
     log: () => {},
   };
@@ -177,6 +180,48 @@ describe("recon ui polish: raw + threads", () => {
     expect(list).toContain("/thread\"");
     expect(list).toContain("polish thread topic");
     expect((await app.request(`/mailboxes/${mbx}?view=threads`, { headers: authed(carol) })).status).toBe(404);
+  });
+});
+
+// Admin lenses against the postgres adapter (recon P9): the switcher comes from
+// the mailbox repository on ctx.dbx, the unclaimed lens from the stats repo.
+describe("recon ui polish on postgres (TEST_DATABASE_URL)", () => {
+  let pg: PgStore | null = null;
+  beforeAll(async () => {
+    pg = await pgStore();
+  });
+  afterAll(async () => {
+    await pg?.db.close();
+  });
+
+  it.skipIf(!PG_URL)("admin switcher lists every pg mailbox with owners + the unclaimed lens; users only their own", async () => {
+    const db = pg!.db;
+    const ctx = makeCtx({ MAILBRIDGE_KEY_DEV: "dev-secret-value" }, db);
+    const app = createApp(ctx);
+    await resetMailboxes(db);
+    const pgpol = await login(app, "mazinbot26@gmail.com");
+    const admin = await login(app, "mazin.biviji1@gmail.com");
+    await claim(app, pgpol, "pgpolishA");
+    await inject(ctx, "pgpolishB@getzoro.com", "pg polish unlinked");
+
+    const adminRes = await app.request("/", { headers: authed(admin) });
+    const adminHtml = await adminRes.text();
+    expect(adminHtml).toContain("pgpolisha@getzoro.com");
+    expect(adminHtml).toContain("mazinbot26@gmail.com"); // owner lens
+    expect(adminHtml).toContain("Unclaimed");
+    expect(adminHtml).toMatch(/<strong>1<\/strong> unclaimed</);
+
+    const unclaimedRes = await app.request("/?mailbox=unclaimed", { headers: authed(admin) });
+    const unclaimedHtml = await unclaimedRes.text();
+    expect(unclaimedRes.status).toBe(200);
+    expect(unclaimedHtml).toContain("pg polish unlinked");
+    expect(unclaimedHtml).not.toContain("Unclaimed</span>"); // already inside the lens
+
+    const userRes = await app.request("/", { headers: authed(pgpol) });
+    const userHtml = await userRes.text();
+    expect(userHtml).toContain("pgpolisha@getzoro.com");
+    expect(userHtml).not.toContain("mailbox=unclaimed"); // the lens link is admin-only
+    expect(userHtml).not.toContain("Unclaimed");
   });
 });
 

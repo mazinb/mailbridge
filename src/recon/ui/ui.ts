@@ -1,9 +1,11 @@
-
 import { Hono } from "hono";
 import { getCookie } from "hono/cookie";
 import type { Ctx } from "../../context.js";
 import { SESSION_COOKIE, principalFromCookie, type Principal } from "../principal.js";
 import { scopeSql } from "../scope.js";
+import { dbx } from "../../store/repos/dbx.js";
+import * as mailboxesRepo from "../../store/repos/mailboxes.js";
+import * as statsRepo from "../../store/repos/stats.js";
 import { authPage, checkLogo, emptyState, fmtFull, mailLogo, messageList, page as shellPage, type ShellOpts } from "./layout.js";
 
 /**
@@ -83,7 +85,7 @@ interface RecentRow {
   id: string;
   subject: string | null;
   from_addr: string;
-  to_json: string;
+  to_json: unknown; // parsed recipient array (repos normalize both stores)
   received_at: string;
   processing_status: string | null;
   read_at: string | null;
@@ -124,12 +126,8 @@ function dashboardMain(
   const rows = recent.map((m) => {
     let to: string | null = null;
     if (admin && !activeMailbox) {
-      try {
-        const list = JSON.parse(m.to_json) as string[];
-        to = list[0] ?? null;
-      } catch {
-        to = null;
-      }
+      const list = m.to_json as string[];
+      to = Array.isArray(list) ? (list[0] ?? null) : null;
     }
     return { ...m, to };
   });
@@ -198,62 +196,31 @@ export function reconUiRoutes(ctx: Ctx): Hono {
     if (mailboxParam === UNCLAIMED && admin) {
       activeMailbox = UNCLAIMED;
     } else if (mailboxParam) {
-      const row = admin
-        ? (ctx.db.prepare("SELECT id FROM mailboxes WHERE id = ? AND released_at IS NULL").get(mailboxParam) as { id: string } | undefined)
-        : (ctx.db.prepare("SELECT id FROM mailboxes WHERE id = ? AND user_id = ? AND released_at IS NULL").get(mailboxParam, p.userId ?? "") as
-            | { id: string }
-            | undefined);
-      if (row) activeMailbox = row.id;
+      const id = await mailboxesRepo.activeMailboxId(dbx(ctx), mailboxParam, admin ? null : (p.userId ?? ""));
+      if (id) activeMailbox = id;
     }
 
-    const scope = activeMailbox === UNCLAIMED ? scopeSql(p, "m", UNCLAIMED) : scopeSql(p, "m");
-    const where = ["m.deleted_at IS NULL"];
-    const params: (string | number)[] = [...scope.params];
-    if (scope.sql) where.push(scope.sql);
-    if (activeMailbox && activeMailbox !== UNCLAIMED) {
-      where.push("EXISTS (SELECT 1 FROM message_mailboxes mmx WHERE mmx.email_id = m.id AND mmx.mailbox_id = ?)");
-      params.push(activeMailbox);
-    }
-    const whereSql = where.join(" AND ");
+    const db = dbx(ctx);
+    const filter = {
+      scope: activeMailbox === UNCLAIMED ? scopeSql(p, "m", UNCLAIMED) : scopeSql(p, "m"),
+      mailboxId: activeMailbox && activeMailbox !== UNCLAIMED ? activeMailbox : undefined,
+    };
 
     const counts = emptyCounts();
-    for (const r of ctx.db
-      .prepare(`SELECT m.processing_status AS s, COUNT(*) AS n FROM inbound m WHERE ${whereSql} GROUP BY m.processing_status`)
-      .all(...params) as { s: string | null; n: number }[]) {
+    for (const r of await statsRepo.statusCounts(db, filter)) {
       const key = r.s && r.s in counts ? (r.s as keyof Counts) : null;
       if (key) counts[key] = r.n;
     }
 
-    const recent = ctx.db
-      .prepare(
-        `SELECT m.id, m.subject, m.from_addr, m.to_json, m.received_at, m.processing_status, m.read_at FROM inbound m
-         WHERE ${whereSql} ORDER BY m.received_at DESC, m.created_at DESC, m.id DESC LIMIT 10`,
-      )
-      .all(...params) as unknown as RecentRow[];
+    const recent = (await statsRepo.dashboardRecent(db, filter, 10)) as unknown as RecentRow[];
 
-    const mailboxes = (
-      admin
-        ? ctx.db
-            .prepare(
-              `SELECT mb.id, mb.address, u.email AS owner FROM mailboxes mb LEFT JOIN users u ON u.id = mb.user_id
-               WHERE mb.released_at IS NULL ORDER BY mb.address`,
-            )
-            .all()
-        : ctx.db
-            .prepare("SELECT id, address FROM mailboxes WHERE user_id = ? AND released_at IS NULL ORDER BY created_at, id")
-            .all(p.userId ?? "")
-    ) as unknown as SwitchMailbox[];
+    const mailboxes = (await mailboxesRepo.switcherList(db, admin, p.userId ?? "")) as unknown as SwitchMailbox[];
 
-    const ownMailboxCount = (
-      ctx.db.prepare("SELECT COUNT(*) AS n FROM mailboxes WHERE user_id = ? AND released_at IS NULL").get(p.userId ?? "") as { n: number }
-    ).n;
+    const ownMailboxCount = await mailboxesRepo.countActiveForUser(db, p.userId ?? "");
 
     let unclaimed: number | null = null;
     if (admin) {
-      const frag = scopeSql(p, "m", UNCLAIMED);
-      unclaimed = (
-        ctx.db.prepare(`SELECT COUNT(*) AS n FROM inbound m WHERE m.deleted_at IS NULL ${frag.sql ? `AND ${frag.sql}` : ""}`).get(...frag.params) as { n: number }
-      ).n;
+      unclaimed = await statsRepo.unclaimedCount(db, scopeSql(p, "m", UNCLAIMED));
     }
 
     const main = dashboardMain(p, counts, recent, mailboxes, activeMailbox, unclaimed, ownMailboxCount);

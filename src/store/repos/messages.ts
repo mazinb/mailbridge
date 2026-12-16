@@ -104,6 +104,8 @@ export interface MessageFilter {
   processingStatus?: string;
   scope?: ScopeFragment;
   mailboxId?: string;
+  /** Only messages received at/after this instant (stats `since`). */
+  receivedSince?: string;
   /** Force an empty result (a user naming a foreign mailbox): `1 = 0`. */
   none?: boolean;
 }
@@ -157,6 +159,11 @@ function listBits(db: Db, f: MessageFilter): ListBits {
       `EXISTS (SELECT 1 FROM message_mailboxes mm WHERE mm.email_id = m.id AND mm.mailbox_id = $${n})`,
     );
     params.push(f.mailboxId);
+    n++;
+  }
+  if (f.receivedSince) {
+    wheres.push(`m.received_at >= $${n}`);
+    params.push(f.receivedSince);
     n++;
   }
   if (f.none) wheres.push("1 = 0");
@@ -352,4 +359,112 @@ export async function threadMessageIds(db: Db, threadKey: string, scope?: ScopeF
     params,
   );
   return rows.map((r) => r.id as string);
+}
+
+// --- Recon UI (P9): the mailbox view / thread toggle / message-detail queries. ---
+
+const iso = (v: unknown): string => (v instanceof Date ? (v as Date).toISOString() : (v as string));
+
+export interface UiListRow {
+  id: string;
+  from_addr: string;
+  subject: string | null;
+  received_at: string;
+  processing_status: string | null;
+  read_at: string | null;
+  thread_key: string | null;
+}
+
+/** Full rows for the recon UI mailbox list: the API filter, unread-first ordering, capped. */
+export async function uiMailboxRows(db: Db, f: MessageFilter, limit: number): Promise<UiListRow[]> {
+  const { join, wheres, params } = listBits(db, f);
+  const rows = await db.query(
+    `SELECT m.id, m.from_addr, m.subject, m.received_at, m.processing_status, m.read_at, m.thread_key FROM inbound m ${join}
+     WHERE ${wheres.join(" AND ")}
+     ORDER BY (m.read_at IS NULL) DESC, m.received_at DESC, ${recency(db, "DESC")} LIMIT $${params.length + 1}`,
+    [...params, limit],
+  );
+  return rows.map((r) => ({
+    id: r.id as string,
+    from_addr: r.from_addr as string,
+    subject: (r.subject as string | null) ?? null,
+    received_at: iso(r.received_at),
+    processing_status: (r.processing_status as string | null) ?? null,
+    read_at: r.read_at == null ? null : iso(r.read_at),
+    thread_key: (r.thread_key as string | null) ?? null,
+  }));
+}
+
+export interface UiThreadRow {
+  thread_key: string;
+  id: string;
+  from_addr: string;
+  subject: string | null;
+  received_at: string;
+  processing_status: string | null;
+  message_count: number;
+  unread: number;
+}
+
+/**
+ * Thread groups for the recon UI Threads toggle: one row per thread under the
+ * filter, newest activity first, carrying the latest message's
+ * sender/subject/status exactly like the legacy per-thread `... ORDER BY
+ * received_at DESC, created_at DESC LIMIT 1` probe (latest = max insertion order).
+ */
+export async function uiThreadRows(db: Db, f: MessageFilter, limit: number): Promise<UiThreadRow[]> {
+  const { join, wheres, params } = listBits(db, f);
+  const whereSql = `WHERE ${["m.thread_key IS NOT NULL", ...wheres].join(" AND ")}`;
+  const groups = await db.query(
+    `SELECT m.thread_key AS thread_key, COUNT(*) AS message_count, SUM(CASE WHEN m.read_at IS NULL THEN 1 ELSE 0 END) AS unread
+     FROM inbound m ${join} ${whereSql}
+     GROUP BY m.thread_key ORDER BY MAX(m.received_at) DESC LIMIT $${params.length + 1}`,
+    [...params, limit],
+  );
+  if (groups.length === 0) return [];
+  // Latest in-scope message of each thread, batched; per-thread pick mirrors the
+  // legacy ORDER BY received_at DESC, created_at DESC in JS.
+  const keys = groups.map((g) => g.thread_key as string);
+  const marks = keys.map((_, i) => `$${i + 1}`).join(",");
+  const latestRows = await db.query(
+    `SELECT m.id, m.thread_key, m.from_addr, m.subject, m.created_at, m.received_at, m.processing_status FROM inbound m
+     WHERE m.thread_key IN (${marks}) AND m.deleted_at IS NULL`,
+    keys,
+  );
+  const latest = new Map<string, Record<string, unknown>>();
+  for (const r of latestRows) {
+    const key = r.thread_key as string;
+    const cur = latest.get(key);
+    const newer =
+      !cur ||
+      iso(r.received_at) > iso(cur.received_at) ||
+      (iso(r.received_at) === iso(cur.received_at) && iso(r.created_at) > iso(cur.created_at));
+    if (newer) latest.set(key, r);
+  }
+  return groups.map((g) => {
+    const l = latest.get(g.thread_key as string)!;
+    return {
+      thread_key: g.thread_key as string,
+      id: l.id as string,
+      from_addr: l.from_addr as string,
+      subject: (l.subject as string | null) ?? null,
+      received_at: iso(l.received_at),
+      processing_status: (l.processing_status as string | null) ?? null,
+      message_count: Number(g.message_count),
+      unread: Number(g.unread),
+    };
+  });
+}
+
+/** Message count of one thread under the scope (the detail view's Thread (n) button). */
+export async function threadMessageCount(db: Db, threadKey: string, scope?: ScopeFragment): Promise<number> {
+  const wheres = ["m.thread_key = $1", "m.deleted_at IS NULL"];
+  const params: unknown[] = [threadKey];
+  if (scope?.sql) {
+    const frag = numbered(scope, 2);
+    wheres.push(`(${frag.sql})`);
+    params.push(...scope.params);
+  }
+  const row = await db.one(`SELECT COUNT(*) AS n FROM inbound m WHERE ${wheres.join(" AND ")}`, params);
+  return Number(row?.n ?? 0);
 }

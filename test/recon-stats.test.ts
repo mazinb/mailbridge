@@ -1,7 +1,7 @@
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, beforeAll, afterAll } from "vitest";
 import { createApp } from "../src/app.js";
 import { parseConfig } from "../src/config.js";
 import type { Ctx } from "../src/context.js";
@@ -12,8 +12,10 @@ import { LocalStore } from "../src/inbound/store.js";
 import { buildMime } from "../src/send/mime.js";
 import { LogSender } from "../src/send/log.js";
 import { SESSION_COOKIE } from "../src/recon/principal.js";
+import { PG_URL, pgStore, resetMailboxes, type PgStore } from "./pgstore.js";
+import type { Db } from "../src/store/db/types.js";
 
-function makeCtx() {
+function makeCtx(env: NodeJS.ProcessEnv = {}, dbx?: Db) {
   const cfg = parseConfig(
     `
 server: { base_url: "http://mb.test" }
@@ -27,15 +29,16 @@ recon:
   allowed_signups: [mazinbot26@gmail.com, mazin.biviji1@gmail.com]
   admins: [mazin.biviji1@gmail.com]
 `,
-    { MAILBRIDGE_KEY_DEV: "dev-secret-value" },
+    { MAILBRIDGE_KEY_DEV: "dev-secret-value", ...env },
   );
   const ctx: Ctx = {
     cfg,
     db: openDb(":memory:"),
+    dbx,
     store: new LocalStore(mkdtempSync(join(tmpdir(), "mb-stats-")), "http://mb.test", "file-secret"),
     sender: new LogSender(),
     bus: new EventBus(),
-    env: { MAILBRIDGE_KEY_DEV: "dev-secret-value" },
+    env: { MAILBRIDGE_KEY_DEV: "dev-secret-value", ...env },
     fetch,
     log: () => {},
   };
@@ -228,5 +231,102 @@ describe("recon stats: GET /v1/stats", () => {
     const res = await app.request("/v1/stats");
     expect(res.status).toBe(401);
     expect(((await json(res)) as { name: string }).name).toBe("unauthorized");
+  });
+});
+
+// Same rollups against the postgres adapter (recon P9): /v1/stats runs on the
+// stats repository over ctx.dbx, so every count/breakdown/unclaimed bucket is
+// computed from pg rows. Runs only with TEST_DATABASE_URL (mailbridge_test);
+// state accumulates across the its, so each uses distinct mailboxes.
+describe("recon stats on postgres (TEST_DATABASE_URL)", () => {
+  let pg: PgStore | null = null;
+  beforeAll(async () => {
+    pg = await pgStore();
+  });
+  afterAll(async () => {
+    await pg?.db.close();
+  });
+
+  it.skipIf(!PG_URL)("scopes per-status counts and the mailbox breakdown to the caller's pg mailboxes", async () => {
+    const db = pg!.db;
+    const ctx = makeCtx({ MAILBRIDGE_KEY_DEV: "dev-secret-value" }, db);
+    const app = createApp(ctx);
+    await resetMailboxes(db);
+    const cookie = await login(app, "mazinbot26@gmail.com");
+
+    const claimRes = await app.request("/v1/mailboxes", {
+      method: "POST",
+      headers: { "content-type": "application/json", ...authed(cookie) },
+      body: JSON.stringify({ local_part: "pgstatsA" }),
+    });
+    expect(claimRes.status).toBe(201);
+    const mbx = (await json(claimRes)) as { id: string };
+
+    const a = await inject(ctx, "pgstatsA@getzoro.com", "pg t07 alpha");
+    const b = await inject(ctx, "pgstatsA@getzoro.com", "pg t07 beta");
+    await inject(ctx, "pgstatsB@getzoro.com", "pg t07 unlinked");
+    await db.one("UPDATE inbound SET processing_status = $1 WHERE id = $2", ["processed", a]);
+    await db.one("UPDATE inbound SET processing_status = $1 WHERE id = $2", ["error", b]);
+
+    const body = (await json(await app.request("/v1/stats", { headers: authed(cookie) }))) as {
+      scope: string;
+      total: number;
+      processed: number;
+      error: number;
+      unprocessed: number;
+      pending: number;
+      skipped: number;
+      unclaimed?: number;
+      last_received_at: string | null;
+      by_mailbox: { mailbox_id: string; address: string; total: number; processed: number; error: number }[];
+    };
+    expect(body.scope).toBe("user");
+    expect(body.processed).toBe(1);
+    expect(body.error).toBe(1);
+    expect(body.total).toBe(2);
+    expect(body.unclaimed).toBeUndefined(); // user principals get no unclaimed bucket
+    expect(body.last_received_at).toBeTruthy();
+    const row = body.by_mailbox.find((r) => r.mailbox_id === mbx.id)!;
+    expect(row.address).toBe("pgstatsa@getzoro.com");
+    expect(row.total).toBe(2);
+    expect(row.processed).toBe(1);
+    expect(row.error).toBe(1);
+
+    // mailbox filter narrows to that mailbox only
+    const filtered = (await json(await app.request(`/v1/stats?mailbox_id=${mbx.id}`, { headers: authed(cookie) }))) as { total: number };
+    expect(filtered.total).toBe(2);
+  });
+
+  it.skipIf(!PG_URL)("admins get the global scope, the unclaimed bucket and since filtering on pg; unknown mailbox 404s", async () => {
+    const db = pg!.db;
+    const ctx = makeCtx({ MAILBRIDGE_KEY_DEV: "dev-secret-value" }, db);
+    const app = createApp(ctx);
+    const user = await login(app, "mazinbot26@gmail.com");
+    const admin = await login(app, "mazin.biviji1@gmail.com");
+
+    // make the third (unlinked) row actionable so the global total is predictable
+    await db.one("UPDATE inbound SET processing_status = $1 WHERE subject = $2", ["pending", "pg t07 unlinked"]);
+
+    const adminBody = (await json(await app.request("/v1/stats", { headers: authed(admin) }))) as {
+      scope: string;
+      total: number;
+      unclaimed: number;
+    };
+    expect(adminBody.scope).toBe("global");
+    expect(adminBody.total).toBe(3); // every non-deleted pg row: the linked pair + the unlinked one
+    expect(adminBody.unclaimed).toBe(1); // pg t07 unlinked has no active-mailbox link
+
+    // since in the far future excludes everything; far past keeps all three
+    const future = (await json(await app.request("/v1/stats?since=2099-01-01T00:00:00Z", { headers: authed(admin) }))) as { total: number };
+    const past = (await json(await app.request("/v1/stats?since=2000-01-01T00:00:00Z", { headers: authed(admin) }))) as { total: number };
+    expect(future.total).toBe(0);
+    expect(past.total).toBe(3);
+
+    // an admin may focus any mailbox by id; an unknown id is a 404 for its owner
+    const mbx = await db.one("SELECT id FROM mailboxes WHERE address = $1", ["pgstatsa@getzoro.com"]);
+    const focused = (await json(await app.request(`/v1/stats?mailbox_id=${mbx!.id}`, { headers: authed(admin) }))) as { total: number };
+    expect(focused.total).toBe(2);
+    const noAccess = await app.request(`/v1/stats?mailbox_id=mbx_missing`, { headers: authed(user) });
+    expect(noAccess.status).toBe(404);
   });
 });
