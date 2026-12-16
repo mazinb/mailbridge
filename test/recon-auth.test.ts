@@ -102,7 +102,7 @@ describe("recon auth: magic link, sessions, /v1/me", () => {
     expect(cookie).toBeTruthy();
     const me = await app.request("/v1/me", { headers: { cookie: `${SESSION_COOKIE}=${cookie}` } });
     expect(me.status).toBe(200);
-    expect(await json(me)).toEqual({ id: expect.any(String), email: "mazinbot26@gmail.com", is_admin: false });
+    expect(await json(me)).toEqual({ kind: "user", id: expect.any(String), email: "mazinbot26@gmail.com", is_admin: false });
   });
 
   it("admin email gets is_admin true; session row stores only the sha256", async () => {

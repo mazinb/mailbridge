@@ -102,7 +102,10 @@ export function reconAuthRoutes(ctx: Ctx): Hono<PrincipalVars> {
 
   app.get("/v1/me", requirePrincipal(ctx), (c) => {
     const p = c.get("principal");
-    return c.json({ id: p.userId, email: p.email, is_admin: p.isAdmin });
+    // User principals identify themselves; the system principal (legacy config key) is anonymous admin.
+    return p.kind === "system"
+      ? c.json({ kind: "system", is_admin: true })
+      : c.json({ kind: "user", id: p.userId, email: p.email, is_admin: p.isAdmin });
   });
 
   return app;

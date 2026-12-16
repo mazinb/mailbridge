@@ -47,7 +47,7 @@ CREATE TABLE IF NOT EXISTS email_tags (
 CREATE INDEX IF NOT EXISTS idx_wfruns_workflow ON workflow_runs(workflow, ts);
 `;
 
-/** Recon tables (T03): users, single-use login tokens, cookie sessions. idempotent via IF NOT EXISTS. */
+/** Recon tables (T03 users/sessions, T04 per-user API keys). Idempotent via IF NOT EXISTS. */
 const RECON_SCHEMA = `
 CREATE TABLE IF NOT EXISTS users (
   id TEXT PRIMARY KEY, email TEXT NOT NULL UNIQUE, is_admin INTEGER NOT NULL DEFAULT 0,
@@ -63,6 +63,11 @@ CREATE TABLE IF NOT EXISTS sessions (
   revoked_at TEXT, created_at TEXT NOT NULL, user_agent TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
+CREATE TABLE IF NOT EXISTS api_keys_user (
+  id TEXT PRIMARY KEY, user_id TEXT NOT NULL, name TEXT NOT NULL, prefix TEXT NOT NULL,
+  key_hash TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL, last_used_at TEXT, revoked_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_api_keys_user_user ON api_keys_user(user_id);
 `;
 
 /** Columns added after the initial schema. ALTERs are guarded so migrate() is idempotent. */
