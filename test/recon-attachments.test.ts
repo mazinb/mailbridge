@@ -261,7 +261,7 @@ describe("recon t08 on postgres (TEST_DATABASE_URL)", () => {
     await pg?.db.close();
   });
 
-  it("serves attachment metadata + bytes and raw with scoped 404s, from pg rows", async () => {
+  it.skipIf(!PG_URL)("serves attachment metadata + bytes and raw with scoped 404s, from pg rows", async () => {
     const db = pg!.db;
     const ctx = makeCtx({ MAILBRIDGE_KEY_DEV: DEV_KEY }, db);
     const app = createApp(ctx);
@@ -314,7 +314,7 @@ describe("recon t08 on postgres (TEST_DATABASE_URL)", () => {
     expect((await app.request(`/v1/messages/${emailId}/attachments/${att.id}`)).status).toBe(401);
   });
 
-  it("groups threads by thread_key within scope with unread counts, from pg rows", async () => {
+  it.skipIf(!PG_URL)("groups threads by thread_key within scope with unread counts, from pg rows", async () => {
     const db = pg!.db;
     const ctx = makeCtx({ MAILBRIDGE_KEY_DEV: DEV_KEY }, db);
     const app = createApp(ctx);

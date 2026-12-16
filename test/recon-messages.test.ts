@@ -296,7 +296,7 @@ describe("recon messages on postgres (TEST_DATABASE_URL)", () => {
     await pg?.db.close();
   });
 
-  it("links ingest mail, scopes lists/details, and records the mailbox link in pg", async () => {
+  it.skipIf(!PG_URL)("links ingest mail, scopes lists/details, and records the mailbox link in pg", async () => {
     const db = pg!.db;
     const ctx = makeCtx({ MAILBRIDGE_KEY_DEV: DEV_KEY }, db);
     const app = createApp(ctx);
@@ -324,7 +324,7 @@ describe("recon messages on postgres (TEST_DATABASE_URL)", () => {
     expect(link!.mailbox_id).toBe(mbxId);
   });
 
-  it("search ?q= via search_tsv returns the same message set the sqlite FTS5 leg sees", async () => {
+  it.skipIf(!PG_URL)("search ?q= via search_tsv returns the same message set the sqlite FTS5 leg sees", async () => {
     const db = pg!.db;
     const ctx = makeCtx({ MAILBRIDGE_KEY_DEV: DEV_KEY }, db);
     const app = createApp(ctx);
@@ -349,7 +349,7 @@ describe("recon messages on postgres (TEST_DATABASE_URL)", () => {
     expect(none.total).toBe(0);
   });
 
-  it("read/unread/delete and cross-user 404s behave identically on pg", async () => {
+  it.skipIf(!PG_URL)("read/unread/delete and cross-user 404s behave identically on pg", async () => {
     const db = pg!.db;
     const ctx = makeCtx({ MAILBRIDGE_KEY_DEV: DEV_KEY }, db);
     const app = createApp(ctx);
