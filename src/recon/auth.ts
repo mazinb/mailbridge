@@ -6,6 +6,8 @@ import { apiError } from "../auth.js";
 import { nowIso } from "../db.js";
 import { dbx } from "../store/repos/dbx.js";
 import { countRecentTokens, insertLoginToken, insertSession, markTokenUsed, loginTokenByHash, revokeSession, upsertUserOnLogin } from "../store/repos/auth.js";
+import { ensurePersonalOrg } from "../store/repos/orgs.js";
+import { ensureOrgsSchema } from "./orgs-schema.js";
 import { SESSION_COOKIE, requirePrincipal, sha256hex, type PrincipalVars } from "./principal.js";
 
 export const TOKEN_TTL_S = 15 * 60; // magic links expire after 15 minutes
@@ -94,6 +96,10 @@ export function reconAuthRoutes(ctx: Ctx): Hono<PrincipalVars> {
     const email = row.email.toLowerCase();
     const isAdmin = ctx.cfg.recon.admins.map((e) => e.toLowerCase()).includes(email);
     const userId = await upsertUserOnLogin(dbx(ctx), `usr_${randomBytes(8).toString("hex")}`, email, isAdmin, now);
+    // P1 org scaffolding: every user gets a personal org (created here for new
+    // users; idempotent backfill for pre-existing rows).
+    await ensureOrgsSchema(ctx);
+    await ensurePersonalOrg(dbx(ctx), userId, email);
 
     const sid = randomBytes(32).toString("base64url");
     await insertSession(dbx(ctx), {

@@ -3,6 +3,7 @@ import type { Ctx } from "../context.js";
 import { apiError } from "../auth.js";
 import { requirePrincipal, type PrincipalVars } from "./principal.js";
 import { dbx } from "../store/repos/dbx.js";
+import { orgIdsForUser } from "../store/repos/orgs.js";
 import {
   derivedAttachmentFile,
   derivedAttachmentsForEmail,
@@ -10,11 +11,13 @@ import {
   mailboxOwnedBy,
   ruleRunOutcomesForEmail,
 } from "../store/repos/rules.js";
-import { createRule, deleteRule, getRule, listRules, RuleError, updateRule } from "./rules.js";
+import { listAuditLog, listRuleRevisions } from "../store/repos/revisions.js";
+import { createRule, deleteRule, getRule, getRuleIncludingDeleted, listRules, RuleError, updateRule, validateRuleInput, type Rule } from "./rules.js";
 import { createSecret, deleteSecret, listSecrets, secretsKey } from "./secrets.js";
 import { ensureRulesSchema } from "./rules-schema.js";
-import { runRulesForEmail } from "./rule-runner.js";
-import { messageVisible } from "./scope.js";
+import { dryRunRule } from "./rule-dryrun.js";
+import { messageVisible, scopeSql } from "./scope.js";
+import { recentMessageIds } from "../store/repos/messages.js";
 
 const err = (e: unknown) => e instanceof RuleError ? apiError(e.status, e.code, e.message) : apiError(500, "application_error", "Internal error");
 const body = async (c: { req: { json(): Promise<unknown> } }) => { try { return ((await c.req.json()) ?? {}) as Record<string, unknown>; } catch { return {}; } };
@@ -49,6 +52,10 @@ export function rulesApiRoutes(ctx: Ctx): Hono<PrincipalVars> {
     const ok = await deleteRule(ctx, c.get("principal"), c.req.param("id"));
     return ok ? c.json({ ok: true, id: c.req.param("id") }) : apiError(404, "not_found", "rule not found");
   });
+
+  // TRUE dry run of ONE saved rule against one message: evaluates match +
+  // simulated action outcomes, writes nothing (no rule_runs, no tags, no
+  // deliveries, no derived files, no processing_status change, no sends).
   app.post("/v1/rules/:id/test", auth, async (c) => {
     const p = c.get("principal");
     const r = await getRule(ctx, p, c.req.param("id"));
@@ -56,9 +63,78 @@ export function rulesApiRoutes(ctx: Ctx): Hono<PrincipalVars> {
     const b = await body(c);
     const emailId = String(b.message_id ?? "");
     if (!emailId || !(await messageVisible(ctx, p, emailId))) return apiError(404, "not_found", "message not found");
-    const n = await runRulesForEmail(ctx, emailId);
-    const runs = await ruleRunOutcomesForEmail(dbx(ctx), emailId, 20);
-    return c.json({ ran: n, runs });
+    const res = await dryRunRule(ctx, r, emailId);
+    if (!res) return apiError(404, "not_found", "message not found");
+    return c.json({ dry_run: true, rule_id: r.id, message_id: emailId, ...res });
+  });
+
+  // Dry-run an UNSAVED rule body (validated, not stored) against explicit
+  // message_ids or, by default, the caller's 50 most recent visible messages.
+  // The AI preview (P4) builds on this endpoint.
+  app.post("/v1/rules/dry-run", auth, async (c) => {
+    try {
+      const p = c.get("principal");
+      if (p.kind !== "user" || !p.userId) return apiError(403, "user_required", "rules belong to a user; sign in as a user");
+      const b = await body(c);
+      const ruleBody = b.rule;
+      if (!ruleBody || typeof ruleBody !== "object" || Array.isArray(ruleBody)) return apiError(422, "invalid_rule", "body.rule must be a rule object");
+      const v = await validateRuleInput(ctx, p.userId, ruleBody as Record<string, unknown>);
+      const now = new Date().toISOString();
+      const rule: Rule = {
+        id: "dryrun",
+        user_id: p.userId,
+        org_id: null,
+        mailbox_id: v.mailbox_id ?? null,
+        name: v.name!,
+        enabled: true,
+        version: 1,
+        priority: v.priority ?? 100,
+        trigger: "email.received",
+        match: (v.match ?? {}) as Rule["match"],
+        actions: (v.actions ?? []) as unknown as Rule["actions"],
+        created_at: now,
+        updated_at: now,
+      };
+      let ids: string[];
+      if (Array.isArray(b.message_ids)) {
+        ids = [...new Set(b.message_ids.map((x: unknown) => String(x)))];
+        for (const id of ids) {
+          if (!(await messageVisible(ctx, p, id))) return apiError(404, "not_found", "message not found: " + id);
+        }
+      } else {
+        const limit = Math.min(Math.max(Math.trunc(Number(b.limit ?? 50)) || 50, 1), 200);
+        ids = await recentMessageIds(dbx(ctx), scopeSql(p), limit);
+      }
+      const results: Record<string, unknown>[] = [];
+      let matched = 0;
+      for (const id of ids) {
+        const r = await dryRunRule(ctx, rule, id);
+        if (!r) continue;
+        if (r.matched) matched++;
+        const subj = (await dbx(ctx).one("SELECT subject FROM inbound WHERE id = $1", [id]))?.subject ?? null;
+        results.push({ message_id: id, subject: subj, ...r });
+      }
+      return c.json({ dry_run: true, checked: results.length, matched, results });
+    } catch (e) { return err(e); }
+  });
+
+  // Revision history of one rule (newest first), behind the shared rule visibility.
+  app.get("/v1/rules/:id/revisions", auth, async (c) => {
+    await ensureRulesSchema(ctx);
+    const r = await getRuleIncludingDeleted(ctx, c.get("principal"), c.req.param("id"));
+    if (!r) return apiError(404, "not_found", "rule not found");
+    const limit = Math.min(Number(c.req.query("limit") ?? 100) || 100, 500);
+    return c.json({ data: await listRuleRevisions(dbx(ctx), r.id, limit) });
+  });
+
+  // Org-scoped audit log; admins/system see every org, users their own orgs.
+  app.get("/v1/audit", auth, async (c) => {
+    await ensureRulesSchema(ctx);
+    const p = c.get("principal");
+    const limit = Math.min(Number(c.req.query("limit") ?? 50) || 50, 200);
+    const targetId = c.req.query("target_id");
+    const orgIds = p.kind === "system" || p.isAdmin ? undefined : await orgIdsForUser(dbx(ctx), p.userId ?? "");
+    return c.json({ data: await listAuditLog(dbx(ctx), { org_ids: orgIds, target_id: targetId, limit }) });
   });
 
   app.get("/v1/rule-runs", auth, async (c) => {

@@ -18,9 +18,12 @@ import type { Db, Row } from "../db/types.js";
 export interface RuleRecord {
   id: string;
   user_id: string;
+  org_id: string | null;
   mailbox_id: string | null;
   name: string;
   enabled: boolean;
+  /** Bumped on every mutation (P1); starts at 1. */
+  version: number;
   priority: number;
   trigger: string;
   match: Record<string, unknown>;
@@ -41,9 +44,11 @@ function toRule(r: Row): RuleRecord {
   return {
     id: String(r.id),
     user_id: String(r.user_id),
+    org_id: (r.org_id as string | null) ?? null,
     mailbox_id: (r.mailbox_id as string | null) ?? null,
     name: String(r.name),
     enabled: Boolean(Number(r.enabled)),
+    version: Number(r.version ?? 1),
     priority: Number(r.priority),
     trigger: String(r.trigger),
     match: j(r.match_json, {}),
@@ -54,7 +59,9 @@ function toRule(r: Row): RuleRecord {
 }
 
 export interface RuleFilter {
-  /** Owner scope; omit for admin/all. */
+  /** Owner scope; omit for admin/all. Matches the owner's own rules AND rules
+   *  shared via one of their orgs (P1) — with the 1:1 personal-org backfill this
+   *  is exactly the pre-P1 per-user visibility. */
   user_id?: string;
   /** Mailbox scope: rules bound to it plus unbound (all-mailboxes) ones. */
   mailbox_id?: string;
@@ -64,8 +71,12 @@ export async function listRules(db: Db, f: RuleFilter): Promise<RuleRecord[]> {
   const where: string[] = ["deleted_at IS NULL"];
   const params: unknown[] = [];
   if (f.user_id !== undefined) {
+    // own OR org-shared; the same user id binds twice ($n, $n+1)
     params.push(f.user_id);
-    where.push("user_id = $" + params.length);
+    const a = params.length;
+    params.push(f.user_id);
+    const b = params.length;
+    where.push(`(user_id = $${a} OR org_id IN (SELECT org_id FROM org_members WHERE user_id = $${b}))`);
   }
   if (f.mailbox_id !== undefined) {
     params.push(f.mailbox_id);
@@ -80,9 +91,17 @@ export async function getRuleById(db: Db, id: string): Promise<RuleRecord | unde
   return r ? toRule(r) : undefined;
 }
 
+/** Same, but also returns soft-deleted rows (revision history outlives the rule). */
+export async function getRuleByIdAny(db: Db, id: string): Promise<RuleRecord | undefined> {
+  const r = await db.one("SELECT * FROM rules WHERE id = $1", [id]);
+  return r ? toRule(r) : undefined;
+}
+
 export interface NewRule {
   id: string;
   user_id: string;
+  /** Owning org (personal org in P1); null until stamped. */
+  org_id?: string | null;
   mailbox_id: string | null;
   name: string;
   enabled: boolean;
@@ -98,9 +117,10 @@ export async function insertRule(db: Db, r: NewRule): Promise<void> {
   // enabled is an INTEGER column on both stores: bind 1/0, never a bare boolean.
   // match/actions live in TEXT json columns: pre-stringified so the array shape
   // survives pg's native pg-array serialization (sqlite adapter passes strings through).
+  // version starts at 1 (column default; bound explicitly so old schema-less rows stay consistent).
   await db.query(
-    "INSERT INTO rules (id, user_id, mailbox_id, name, enabled, priority, trigger, match_json, actions_json, created_at, updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
-    [r.id, r.user_id, r.mailbox_id, r.name, r.enabled ? 1 : 0, r.priority, r.trigger, JSON.stringify(r.match), JSON.stringify(r.actions), r.created_at, r.updated_at],
+    "INSERT INTO rules (id, user_id, org_id, mailbox_id, name, enabled, priority, trigger, match_json, actions_json, version, created_at, updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,1,$11,$12)",
+    [r.id, r.user_id, r.org_id ?? null, r.mailbox_id, r.name, r.enabled ? 1 : 0, r.priority, r.trigger, JSON.stringify(r.match), JSON.stringify(r.actions), r.created_at, r.updated_at],
   );
 }
 
@@ -114,16 +134,38 @@ export interface RulePatch {
   updated_at: string;
 }
 
-export async function updateRule(db: Db, id: string, p: RulePatch): Promise<void> {
-  await db.query(
-    "UPDATE rules SET name=$1, mailbox_id=$2, enabled=$3, priority=$4, match_json=$5, actions_json=$6, updated_at=$7 WHERE id=$8",
-    [p.name, p.mailbox_id, p.enabled ? 1 : 0, p.priority, JSON.stringify(p.match), JSON.stringify(p.actions), p.updated_at, id],
-  );
+/**
+ * Update + version bump (every mutation increments). With expectedVersion set the
+ * UPDATE also matches on the current version: no row -> optimistic-lock conflict
+ * (caller turns that into 409 version_conflict). Returns the new version.
+ */
+export async function updateRule(db: Db, id: string, p: RulePatch, expectedVersion?: number): Promise<number | undefined> {
+    const sql =
+    "UPDATE rules SET name=$1, mailbox_id=$2, enabled=$3, priority=$4, match_json=$5, actions_json=$6, updated_at=$7, version=version+1 WHERE id=$8" +
+    (expectedVersion === undefined ? "" : " AND version=$9") +
+    " RETURNING version";
+  const params: unknown[] = [
+    p.name,
+    p.mailbox_id,
+    p.enabled ? 1 : 0,
+    p.priority,
+    JSON.stringify(p.match),
+    JSON.stringify(p.actions),
+    p.updated_at,
+    id,
+  ];
+  if (expectedVersion !== undefined) params.push(expectedVersion);
+  const rows = await db.query(sql, params);
+  return rows.length > 0 ? Number(rows[0]!.version) : undefined;
 }
 
-/** Soft-delete (audit trail keeps the row; run history joins on id). */
-export async function softDeleteRule(db: Db, id: string, deletedAt: string): Promise<void> {
-  await db.query("UPDATE rules SET deleted_at = $1, enabled = 0 WHERE id = $2", [deletedAt, id]);
+/** Soft-delete (audit trail keeps the row; run history joins on id). Bumps version; returns it. */
+export async function softDeleteRule(db: Db, id: string, deletedAt: string): Promise<number | undefined> {
+  const rows = await db.query("UPDATE rules SET deleted_at = $1, enabled = 0, version = version + 1 WHERE id = $2 AND deleted_at IS NULL RETURNING version", [
+    deletedAt,
+    id,
+  ]);
+  return rows.length > 0 ? Number(rows[0]!.version) : undefined;
 }
 
 /** Enabled, live rules of one owner, priority order (rule runner). */

@@ -267,6 +267,16 @@ export async function listMessageRefs(
   return { ids: rows.map((r) => r.id as string), total };
 }
 
+/** Most recent in-scope, non-deleted message ids, strictly by recency (dry-run default window). */
+export async function recentMessageIds(db: Db, scope: ScopeFragment | undefined, limit: number): Promise<string[]> {
+  const { join, wheres, params } = listBits(db, { scope });
+  const rows = await db.query(
+    `SELECT m.id FROM inbound m ${join} WHERE ${wheres.join(" AND ")} ORDER BY m.received_at DESC, ${recency(db, "DESC")} LIMIT $${params.length + 1}`,
+    [...params, limit],
+  );
+  return rows.map((r) => String(r.id));
+}
+
 /** Mark read (or unread when `read = false`). Returns true when a row changed. */
 export async function markRead(db: Db, id: string, read = true): Promise<boolean> {
   const rows = await db.query("UPDATE inbound SET read_at = $1 WHERE id = $2 AND deleted_at IS NULL RETURNING id", [

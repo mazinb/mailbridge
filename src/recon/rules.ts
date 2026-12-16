@@ -1,7 +1,9 @@
 import { randomBytes } from "node:crypto";
 import type { Ctx } from "../context.js";
 import { dbx } from "../store/repos/dbx.js";
+import { ensurePersonalOrg, orgIdsForUser } from "../store/repos/orgs.js";
 import {
+  getRuleByIdAny,
   getRuleById as getRuleRow,
   insertRule,
   listRules as listRuleRows,
@@ -10,6 +12,7 @@ import {
   updateRule as updateRuleRow,
   type RuleRecord,
 } from "../store/repos/rules.js";
+import { insertAuditLog, insertRuleRevision, type RuleAuditAction, type RuleAuditSource } from "../store/repos/revisions.js";
 import type { Principal } from "./principal.js";
 import { ensureRulesSchema } from "./rules-schema.js";
 import { secretOwnedBy } from "./secrets.js";
@@ -22,13 +25,34 @@ export type RuleAction =
   | { type: "forward"; to: string }
   | { type: "label"; tag: string };
 export interface Rule {
-  id: string; user_id: string; mailbox_id: string | null; name: string; enabled: boolean; priority: number;
+  id: string; user_id: string; org_id: string | null; mailbox_id: string | null; name: string; enabled: boolean;
+  /** Bumped on every mutation; send base_version on PATCH for an optimistic lock. */
+  version: number; priority: number;
   trigger: string; match: RuleMatch; actions: RuleAction[]; created_at: string; updated_at: string;
 }
 export class RuleError extends Error { constructor(public status: number, public code: string, msg: string) { super(msg); } }
 
 const ACTION_TYPES = new Set(["pdf_unlock", "parse", "webhook", "forward", "label"]);
 const isAdmin = (p: Principal) => p.kind === "system" || p.isAdmin;
+
+/** The authenticated principal as audit actor: user id, or the system principal. (hermes arrives in P4.) */
+const actorOf = (p: Principal): { actor_type: "user" | "system"; actor_id: string } =>
+  p.kind === "user" && p.userId ? { actor_type: "user", actor_id: p.userId } : { actor_type: "system", actor_id: "system" };
+
+/** Audit source for a service-layer mutation: the UI toggle path sends enabled-only patches. */
+const sourceFor = (body: Record<string, unknown>, fallback: RuleAuditSource): RuleAuditSource => {
+  const keys = Object.keys(body).filter((k) => k !== "base_version");
+  return keys.length === 1 && keys[0] === "enabled" ? "toggle" : fallback;
+};
+
+/** Field-level before/after for the changed keys only. */
+function diffFields(before: Record<string, unknown>, after: Record<string, unknown>): Record<string, { before: unknown; after: unknown }> {
+  const diff: Record<string, { before: unknown; after: unknown }> = {};
+  for (const k of Object.keys(after)) {
+    if (JSON.stringify(before[k]) !== JSON.stringify(after[k])) diff[k] = { before: before[k] ?? null, after: after[k] ?? null };
+  }
+  return diff;
+}
 
 /** Domain view of a repo row: match/actions typed, everything else identical. */
 function rowToRule(r: RuleRecord): Rule {
@@ -104,11 +128,21 @@ export async function validateRuleInput(ctx: Ctx, ownerId: string, body: Record<
 
 export async function listRules(ctx: Ctx, p: Principal, mailboxId?: string): Promise<Rule[]> {
   await ensureRulesSchema(ctx);
-  // non-admin principals are scoped to their own rules; admins see all (or, with
-  // a mailbox filter, that mailbox's rules plus unbound ones).
+  // non-admin principals are scoped to their own rules plus rules shared into an
+  // org they belong to (P1; the 1:1 personal-org backfill keeps the old
+  // per-user visibility); admins see all (or, with a mailbox filter, that
+  // mailbox's rules plus unbound ones).
   const userId = !isAdmin(p) ? (p.userId ?? "") : undefined;
   const rows = await listRuleRows(dbx(ctx), { user_id: userId, mailbox_id: mailboxId });
   return rows.map(rowToRule);
+}
+
+/** Own rules OR rules in an org the caller belongs to; admins see everything. */
+async function ruleVisible(ctx: Ctx, rule: Rule, p: Principal): Promise<boolean> {
+  if (isAdmin(p)) return true;
+  if (rule.user_id === p.userId) return true;
+  if (!rule.org_id || !p.userId) return false;
+  return (await orgIdsForUser(dbx(ctx), p.userId)).includes(rule.org_id);
 }
 
 export async function getRule(ctx: Ctx, p: Principal, id: string): Promise<Rule | undefined> {
@@ -116,8 +150,7 @@ export async function getRule(ctx: Ctx, p: Principal, id: string): Promise<Rule 
   const r = await getRuleRow(dbx(ctx), id);
   if (!r) return undefined;
   const rule = rowToRule(r);
-  if (!isAdmin(p) && rule.user_id !== p.userId) return undefined;
-  return rule;
+  return (await ruleVisible(ctx, rule, p)) ? rule : undefined;
 }
 
 export async function createRule(ctx: Ctx, p: Principal, body: Record<string, unknown>): Promise<Rule> {
@@ -126,9 +159,11 @@ export async function createRule(ctx: Ctx, p: Principal, body: Record<string, un
   const v = await validateRuleInput(ctx, p.userId, body);
   const id = "rul_" + randomBytes(8).toString("hex");
   const now = new Date().toISOString();
+    const orgId = await ensurePersonalOrg(dbx(ctx), p.userId, p.email);
   await insertRule(dbx(ctx), {
     id,
     user_id: p.userId,
+    org_id: orgId,
     mailbox_id: v.mailbox_id ?? null,
     name: v.name!,
     enabled: v.enabled !== false,
@@ -139,14 +174,29 @@ export async function createRule(ctx: Ctx, p: Principal, body: Record<string, un
     created_at: now,
     updated_at: now,
   });
-  return (await getRule(ctx, p, id))!;
+  const rule = (await getRule(ctx, p, id))!;
+  await recordRevision(ctx, p, rule, "rule.create", "api", null);
+  return rule;
+}
+
+/** Like getRule, but also resolves soft-deleted rules (revision/audit history). */
+export async function getRuleIncludingDeleted(ctx: Ctx, p: Principal, id: string): Promise<Rule | undefined> {
+  await ensureRulesSchema(ctx);
+  const r = await getRuleByIdAny(dbx(ctx), id);
+  if (!r) return undefined;
+  const rule = rowToRule(r);
+  return (await ruleVisible(ctx, rule, p)) ? rule : undefined;
 }
 
 export async function updateRule(ctx: Ctx, p: Principal, id: string, body: Record<string, unknown>): Promise<Rule | undefined> {
   const cur = await getRule(ctx, p, id);
   if (!cur) return undefined;
+  const baseVersion = body.base_version;
+    if (baseVersion !== undefined && Number(baseVersion) !== cur.version) {
+    throw new RuleError(409, "version_conflict", `version changed: expected ${baseVersion}, current ${cur.version}`);
+  }
   const v = await validateRuleInput(ctx, cur.user_id, body, true);
-  await updateRuleRow(dbx(ctx), id, {
+  const next = {
     name: v.name ?? cur.name,
     mailbox_id: v.mailbox_id === undefined ? cur.mailbox_id : v.mailbox_id,
     enabled: v.enabled ?? cur.enabled,
@@ -154,13 +204,65 @@ export async function updateRule(ctx: Ctx, p: Principal, id: string, body: Recor
     match: (v.match ?? cur.match) as Record<string, unknown>,
     actions: (v.actions ?? cur.actions) as unknown as Record<string, unknown>[],
     updated_at: new Date().toISOString(),
-  });
-  return getRule(ctx, p, id);
+  };
+  const newVersion = await updateRuleRow(dbx(ctx), id, next, baseVersion === undefined ? undefined : Number(baseVersion));
+  if (newVersion === undefined) throw new RuleError(409, "version_conflict", "version changed concurrently; retry with the current version");
+  const updated = (await getRule(ctx, p, id))!;
+  const onlyToggle =
+    v.enabled !== undefined &&
+    v.enabled !== cur.enabled &&
+    v.name === undefined &&
+    v.mailbox_id === undefined &&
+    v.priority === undefined &&
+    v.match === undefined &&
+    v.actions === undefined;
+  const action: RuleAuditAction = onlyToggle ? (updated.enabled ? "rule.enable" : "rule.disable") : "rule.update";
+  await recordRevision(ctx, p, updated, action, sourceFor(body, "api"), diffFields(cur as unknown as Record<string, unknown>, updated as unknown as Record<string, unknown>));
+  return updated;
 }
 
 export async function deleteRule(ctx: Ctx, p: Principal, id: string): Promise<boolean> {
   const cur = await getRule(ctx, p, id);
   if (!cur) return false;
-  await softDeleteRule(dbx(ctx), id, new Date().toISOString());
+  const now = new Date().toISOString();
+  const newVersion = await softDeleteRule(dbx(ctx), id, now);
+  const deletedState = { ...cur, enabled: false, deleted_at: now, version: newVersion ?? cur.version + 1 } as unknown as Record<string, unknown>;
+  await recordRevision(ctx, p, deletedState as never, "rule.delete", "api", diffFields(cur as unknown as Record<string, unknown>, deletedState));
   return true;
+}
+
+/** One rule_revisions row + one audit_log row per mutation, actor-stamped, org-scoped. */
+async function recordRevision(
+  ctx: Ctx,
+  p: Principal,
+  rule: Rule,
+  action: RuleAuditAction,
+  source: RuleAuditSource,
+  diff: Record<string, { before: unknown; after: unknown }> | null,
+): Promise<void> {
+  const now = new Date().toISOString();
+  const actor = actorOf(p);
+  const snapshot = rule as unknown as Record<string, unknown>;
+  await insertRuleRevision(dbx(ctx), {
+    rule_id: rule.id,
+    org_id: rule.org_id,
+    version: Number(rule.version ?? 1),
+    snapshot,
+    diff,
+    actor_type: actor.actor_type,
+    actor_id: actor.actor_id,
+    source,
+    ts: now,
+  });
+  await insertAuditLog(dbx(ctx), {
+    org_id: rule.org_id,
+    actor_type: actor.actor_type,
+    actor_id: actor.actor_id,
+    action,
+    target_type: "rule",
+    target_id: rule.id,
+    diff,
+    source,
+    ts: now,
+  });
 }

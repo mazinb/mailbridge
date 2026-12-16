@@ -90,6 +90,36 @@ CREATE TABLE IF NOT EXISTS webhooks_user (
 CREATE INDEX IF NOT EXISTS webhooks_user_user_id_idx ON webhooks_user(user_id);
 `;
 
+/** Workflow-builder P1: orgs, rule revisions, org audit log (mirror of migrations/pg/0004_workflow_p1.sql). */
+const WORKFLOW_P1_SCHEMA = `
+CREATE TABLE IF NOT EXISTS orgs (
+  id TEXT PRIMARY KEY, name TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS org_members (
+  org_id TEXT NOT NULL REFERENCES orgs(id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  role TEXT NOT NULL DEFAULT 'member' CHECK (role IN ('owner','member')),
+  created_at TEXT NOT NULL, UNIQUE (org_id, user_id));
+CREATE INDEX IF NOT EXISTS org_members_user_id_idx ON org_members(user_id);
+CREATE TABLE IF NOT EXISTS rule_revisions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, rule_id TEXT NOT NULL, org_id TEXT,
+  version INTEGER NOT NULL, snapshot_json TEXT NOT NULL, diff_json TEXT,
+  actor_type TEXT NOT NULL CHECK (actor_type IN ('user','hermes','system')),
+  actor_id TEXT NOT NULL,
+  source TEXT NOT NULL CHECK (source IN ('form','api','toggle','ai_proposal','system')),
+  proposal_id TEXT, ts TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS rule_revisions_rule_id_idx ON rule_revisions(rule_id);
+CREATE INDEX IF NOT EXISTS rule_revisions_org_id_idx ON rule_revisions(org_id);
+CREATE TABLE IF NOT EXISTS audit_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, org_id TEXT, ts TEXT NOT NULL,
+  actor_type TEXT NOT NULL CHECK (actor_type IN ('user','hermes','system')),
+  actor_id TEXT NOT NULL,
+  action TEXT NOT NULL CHECK (action IN ('rule.create','rule.update','rule.enable','rule.disable','rule.delete')),
+  target_type TEXT NOT NULL, target_id TEXT NOT NULL, diff_json TEXT,
+  source TEXT CHECK (source IN ('form','api','toggle','ai_proposal','system')));
+CREATE INDEX IF NOT EXISTS audit_log_org_id_idx ON audit_log(org_id);
+CREATE INDEX IF NOT EXISTS audit_log_target_idx ON audit_log(target_type, target_id);
+`;
+
 /** Columns added after the initial schema. ALTERs are guarded so migrate() is idempotent. */
 const INBOUND_EXTRA_COLUMNS: [string, string][] = [
   ["read_at", "TEXT"],
@@ -124,10 +154,12 @@ export function threadKeyFor(subject: string | null | undefined): string {
 export function migrate(db: Db): void {
   db.exec(RECON_SCHEMA);
   db.exec(WEBHOOKS_SCHEMA);
+  db.exec(WORKFLOW_P1_SCHEMA);
   const cols = new Set((db.prepare("PRAGMA table_info(inbound)").all() as { name: string }[]).map((c) => c.name));
   for (const [name, type] of INBOUND_EXTRA_COLUMNS) {
     if (!cols.has(name)) db.exec(`ALTER TABLE inbound ADD COLUMN ${name} ${type}`);
   }
+  migrateWorkflowP1Columns(db);
   const ftsMissing = !db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbound_fts'").get();
   db.exec(FTS_SCHEMA);
   if (ftsMissing) db.exec("INSERT INTO inbound_fts(inbound_fts) VALUES('rebuild')");
@@ -164,6 +196,38 @@ export function migrate(db: Db): void {
       EXISTS(SELECT 1 FROM workflow_runs w JOIN events e ON e.id=w.event_id WHERE e.email_id=inbound.id AND w.status='ok'));
     UPDATE inbound SET processing_status='unprocessed' WHERE processing_status IS NULL;
   `);
+}
+
+/**
+ * P1 column/backfill pass for pre-existing sqlite databases (mirror of the pg
+ * 0004 migration's guarded sections). The rules table may not exist yet on a
+ * fresh db (created later by recon/rules-schema.ts with the columns included);
+ * every step is conditional, so re-running is a no-op.
+ */
+function migrateWorkflowP1Columns(db: Db): void {
+  const now = new Date().toISOString();
+  const tableExists = (name: string): boolean => !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name);
+  // Personal org + owner membership per user (guarded: users without any membership).
+  db.exec(`
+    INSERT INTO orgs (id, name, created_at)
+    SELECT 'org_' || substr(u.id, 5), u.email || ' (personal)', '${now}'
+    FROM users u WHERE NOT EXISTS (SELECT 1 FROM org_members om WHERE om.user_id = u.id);
+    INSERT INTO org_members (org_id, user_id, role, created_at)
+    SELECT 'org_' || substr(u.id, 5), u.id, 'owner', '${now}'
+    FROM users u WHERE NOT EXISTS (SELECT 1 FROM org_members om WHERE om.user_id = u.id);
+  `);
+  const addCol = (table: string, col: string, ddl: string): void => {
+    const has = (db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]).some((c) => c.name === col);
+    if (!has) db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${ddl}`);
+  };
+  addCol("api_keys_user", "org_id", "TEXT");
+  db.exec("UPDATE api_keys_user SET org_id = (SELECT om.org_id FROM org_members om WHERE om.user_id = api_keys_user.user_id AND om.role = 'owner' LIMIT 1) WHERE org_id IS NULL");
+  if (tableExists("rules")) {
+    addCol("rules", "version", "INTEGER NOT NULL DEFAULT 1");
+    addCol("rules", "org_id", "TEXT");
+    db.exec("CREATE INDEX IF NOT EXISTS rules_org_id_idx ON rules(org_id)");
+    db.exec("UPDATE rules SET org_id = (SELECT om.org_id FROM org_members om WHERE om.user_id = rules.user_id AND om.role = 'owner' LIMIT 1) WHERE org_id IS NULL");
+  }
 }
 
 export function openDb(path: string): Db {

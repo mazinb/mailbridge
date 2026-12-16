@@ -29,6 +29,10 @@ const EXPECTED_TABLES = [
   "api_keys_user",
   "mailboxes",
   "message_mailboxes",
+  "orgs",
+  "org_members",
+  "rule_revisions",
+  "audit_log",
   "schema_migrations",
 ];
 

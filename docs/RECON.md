@@ -132,13 +132,18 @@ admin also gets \`unclaimed\` and \`scope:"global"\`.
 | Method | Path | Notes |
 |---|---|---|
 | GET/POST | /v1/rules | {name, mailbox_id?, enabled, priority, match:{from?, subject_contains?, has_attachment?, filename_glob?}, actions:[…]} |
-| GET/PATCH/DELETE | /v1/rules/:id | DELETE = disable + deleted flag |
-| POST | /v1/rules/:id/test | {message_id} → dry run result, writes nothing |
+| GET/PATCH/DELETE | /v1/rules/:id | DELETE = disable + deleted flag. PATCH accepts optional \`base_version\` → optimistic lock, stale → 409 \`version_conflict\`; every mutation bumps \`version\` |
+| POST | /v1/rules/:id/test | {message_id} → **true dry run of that ONE rule**: \`{dry_run:true, matched, conditions:{...}, actions:[{type,params,status,detail}]}\`. Pure: no rule_runs, no derived_attachments, no email_tags, no deliveries, no processing_status change, no sends, no qpdf |
+| POST | /v1/rules/dry-run | {rule:{...}, message_ids?, limit?} → dry run an UNSAVED rule body (validated, not stored) against explicit messages or the caller's 50 most recent visible ones (limit ≤ 200). Zero side effects; the AI proposal preview (P4) builds on this |
+| GET | /v1/rules/:id/revisions | full snapshot + field-level diff per mutation, newest first (soft-deleted rules included) |
+| GET | /v1/audit?limit=&target_id= | org-scoped append-only audit log (user/hermes/system actor; admins see all orgs) |
 | GET | /v1/rule-runs?email_id=&rule_id= | |
 
 Action types: \`tag {tag}\` (real), \`webhook {webhook_id}\` (real), \`pdf_unlock {secret_id}\` (stub → rule_runs.status='stub', later qpdf),
 \`parse {parser}\` (stub), \`dify {workflow_id}\` (future). Rules run on \`email.received\` for messages in the owner's mailboxes,
 alongside the existing YAML workflows (which remain admin/system-level).
+
+**P1 hardening (2026-12):** \`rules.version\` starts at 1 and increments on every update/enable/disable/delete; \`rule_revisions\` (snapshot_json + diff_json) and the org-scoped \`audit_log\` (actions rule.create/update/enable/disable/delete, actor_type user|hermes|system, source form|api|toggle|ai_proposal|system) get exactly one row per mutation. Org scaffolding: every user owns a personal org (\`org_\` id, owner role, created at first login; existing users backfilled idempotently by \`migrations/pg/0004_workflow_p1.sql\` / the sqlite migrate), rules carry \`org_id\`, and rule visibility is own-OR-org (with the 1:1 backfill identical to the old per-user view).
 
 ### Secrets (PDF passwords)
 | Method | Path | Notes |

@@ -23,11 +23,10 @@ import type { Rule, RuleAction } from "./rules.js";
 
 type Outcome = { status: "ok" | "error" | "stub"; detail: string };
 
-interface Msg { id: string; s3_key: string; from_addr: string; subject: string | null }
-interface Att { id: string; filename: string; content_type: string; object_key: string; size: number }
+export interface Msg { id: string; s3_key: string; from_addr: string; subject: string | null }
+export interface Att { id: string; filename: string; content_type: string; object_key: string; size: number }
 
 const isPdf = (a: Att) => a.content_type === "application/pdf" || /\.pdf$/i.test(a.filename);
-
 async function logRun(ctx: Ctx, rule: Rule, emailId: string | null, action: string, o: Outcome) {
   await insertRuleRun(dbx(ctx), {
     rule_id: rule.id,
@@ -40,13 +39,39 @@ async function logRun(ctx: Ctx, rule: Rule, emailId: string | null, action: stri
   });
 }
 
-function matches(rule: Rule, msg: Msg, atts: Att[]): boolean {
+export interface MatchEvaluation {
+  /** AND of every configured condition (plus mailbox applicability at the caller). */
+  matched: boolean;
+  /** Per-condition result; only configured conditions appear. */
+  conditions: Partial<Record<"from" | "subject_contains" | "has_attachment" | "has_pdf", boolean>>;
+}
+
+/** Pure condition evaluation — shared by the live runner and the dry run. */
+export function evaluateMatch(rule: Rule, msg: Msg, atts: Att[]): MatchEvaluation {
   const m = rule.match ?? {};
-  if (m.from && !msg.from_addr.toLowerCase().includes(m.from.toLowerCase())) return false;
-  if (m.subject_contains && !(msg.subject ?? "").toLowerCase().includes(m.subject_contains.toLowerCase())) return false;
-  if (m.has_attachment && atts.length === 0) return false;
-  if (m.has_pdf && !atts.some(isPdf)) return false;
-  return true;
+  const conditions: MatchEvaluation["conditions"] = {};
+  let matched = true;
+  if (m.from) {
+    conditions.from = msg.from_addr.toLowerCase().includes(m.from.toLowerCase());
+    matched = matched && conditions.from;
+  }
+  if (m.subject_contains) {
+    conditions.subject_contains = (msg.subject ?? "").toLowerCase().includes(m.subject_contains.toLowerCase());
+    matched = matched && conditions.subject_contains;
+  }
+  if (m.has_attachment !== undefined) {
+    conditions.has_attachment = atts.length > 0 || !m.has_attachment;
+    matched = matched && conditions.has_attachment;
+  }
+  if (m.has_pdf !== undefined) {
+    conditions.has_pdf = atts.some(isPdf) || !m.has_pdf;
+    matched = matched && conditions.has_pdf;
+  }
+  return { matched, conditions };
+}
+
+function matches(rule: Rule, msg: Msg, atts: Att[]): boolean {
+  return evaluateMatch(rule, msg, atts).matched;
 }
 
 function qpdfDecrypt(input: Buffer, password: string): Promise<Buffer> {
@@ -146,8 +171,8 @@ export async function runRulesForEmail(ctx: Ctx, emailId: string): Promise<numbe
     const rules = await enabledRulesForOwner(db, owner);
     for (const row of rules) {
       const rule: Rule = {
-        id: row.id, user_id: row.user_id, mailbox_id: row.mailbox_id, name: row.name, enabled: row.enabled,
-        priority: row.priority, trigger: row.trigger,
+        id: row.id, user_id: row.user_id, org_id: row.org_id, mailbox_id: row.mailbox_id, name: row.name, enabled: row.enabled,
+        version: row.version, priority: row.priority, trigger: row.trigger,
         match: row.match as Rule["match"], actions: row.actions as unknown as Rule["actions"], created_at: row.created_at, updated_at: row.updated_at,
       };
       if (rule.mailbox_id && !mbIds.includes(rule.mailbox_id)) continue;

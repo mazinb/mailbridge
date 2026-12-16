@@ -129,9 +129,9 @@ paths:
       responses: { '200': { description: Rule }, '404': { description: not found / not yours } }
     patch:
       tags: [recon-rules]
-      summary: Update a rule
+      summary: 'Update a rule; optional base_version enables an optimistic lock (stale version -> 409 version_conflict). Every mutation bumps version and writes one rule_revisions + one audit_log row'
       parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
-      responses: { '200': { description: Rule } }
+      responses: { '200': { description: Rule }, '409': { description: version_conflict } }
     delete:
       tags: [recon-rules]
       summary: Delete (soft) a rule
@@ -140,9 +140,25 @@ paths:
   /v1/rules/{id}/test:
     post:
       tags: [recon-rules]
-      summary: 'Run the caller''s rules against a message {message_id}'
+      summary: 'TRUE dry run of this ONE rule against {message_id}: evaluates match + simulates each action. Pure: writes nothing (no rule_runs/derived_attachments/email_tags/deliveries, no processing_status change) and sends nothing'
       parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
-      responses: { '200': { description: '{ran, runs}' } }
+      responses: { '200': { description: '{dry_run:true, rule_id, message_id, matched, conditions:{from?,subject_contains?,has_attachment?,has_pdf?}, actions:[{type, params, status, detail}]}, 404 message/rule' } }
+  /v1/rules/dry-run:
+    post:
+      tags: [recon-rules]
+      summary: 'Dry run an UNSAVED rule {rule:{...}} (validated, not stored) against explicit message_ids or, by default, the caller''s 50 most recent visible messages (?limit caps at 200). Zero side effects. Used by the AI proposal preview (P4).'
+      responses: { '200': { description: '{dry_run:true, checked, matched, results:[{message_id, subject, matched, conditions, actions}]}' }, '404': { description: unknown message_id }, '422': { description: invalid rule body } }
+  /v1/rules/{id}/revisions:
+    get:
+      tags: [recon-rules]
+      summary: Full snapshot + field diff per mutation, newest first (works for soft-deleted rules too)
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses: { '200': { description: '{data:[{id, rule_id, org_id, version, snapshot, diff:{field:{before,after}}, actor_type: user|hermes|system, actor_id, source: form|api|toggle|ai_proposal|system, ts}]}' }, '404': { description: not found / not visible } }
+  /v1/audit:
+    get:
+      tags: [recon-rules]
+      summary: Org-scoped append-only audit log (users: their orgs; admin/system: all). Filters ?limit= (<=200, default 50) ?target_id=
+      responses: { '200': { description: '{data:[{id, org_id, ts, actor_type, actor_id, action: rule.create|rule.update|rule.enable|rule.disable|rule.delete, target_type, target_id, diff, source}]}' } }
   /v1/rule-runs:
     get:
       tags: [recon-rules]
