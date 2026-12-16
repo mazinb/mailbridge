@@ -4,6 +4,7 @@ import { nowIso } from "../db.js";
 import { signSvix } from "../svix.js";
 import { buildReceivedPayload } from "./payload.js";
 import { emitEvent } from "../events/store.js";
+import { recomputeProcessing } from "../recon/processing.js";
 
 /** Seconds before attempt n+1 (index = attempts so far). ~2 days total, then status "failed". */
 export const RETRY_SCHEDULE_S = [5, 30, 300, 1800, 7200, 21600, 43200, 86400];
@@ -48,6 +49,7 @@ async function attempt(ctx: Ctx, d: DeliveryRow, now: number): Promise<void> {
   const attempts = d.attempts + 1;
   if (!error) {
     ctx.db.prepare("UPDATE deliveries SET status='ok', attempts=?, last_http_status=?, last_error=NULL, updated_at=? WHERE id=?").run(attempts, httpStatus, nowIso(), d.id);
+    recomputeProcessing(ctx, d.email_id);
     return;
   }
   const delay = RETRY_SCHEDULE_S[d.attempts];
@@ -59,6 +61,7 @@ async function attempt(ctx: Ctx, d: DeliveryRow, now: number): Promise<void> {
       source: "dispatch",
       data: { target: d.target, error, attempts, http_status: httpStatus },
     });
+    recomputeProcessing(ctx, d.email_id);
   } else {
     ctx.db.prepare("UPDATE deliveries SET attempts=?, next_attempt_at=?, last_http_status=?, last_error=?, updated_at=? WHERE id=?").run(attempts, now + delay * 1000, httpStatus, error, nowIso(), d.id);
   }

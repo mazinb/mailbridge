@@ -14,6 +14,9 @@ export interface MessageRow {
   read_at: string | null;
   deleted_at: string | null;
   thread_key: string | null;
+  processing_status: string | null;
+  processing_error: string | null;
+  processed_at: string | null;
   created_at: string;
   received_at: string;
 }
@@ -30,7 +33,7 @@ export interface AttachmentRow {
   object_key: string;
 }
 
-const COLS = "id, message_id, from_addr, to_json, cc_json, subject, text, html, size, status, read_at, deleted_at, thread_key, created_at, received_at";
+const COLS = "id, message_id, from_addr, to_json, cc_json, subject, text, html, size, status, read_at, deleted_at, thread_key, processing_status, processing_error, processed_at, created_at, received_at";
 
 /** Turn user search text into a safe FTS5 MATCH query: quoted tokens ANDed, last token prefix-matched. */
 export function ftsQuery(q: string): string {
@@ -44,6 +47,7 @@ export interface ListOptions {
   offset: number;
   q?: string;
   unreadOnly?: boolean;
+  processingStatus?: string;
 }
 
 /** List messages, unread first; `q` filters via the FTS5 index. Soft-deleted rows are excluded. */
@@ -57,6 +61,10 @@ export function listMessages(ctx: Ctx, opts: ListOptions): { rows: MessageRow[];
     params.push(q);
   }
   if (opts.unreadOnly) where.push("read_at IS NULL");
+  if (opts.processingStatus) {
+    where.push("processing_status = ?");
+    params.push(opts.processingStatus);
+  }
   const whereSql = `WHERE ${where.join(" AND ")}`;
   const total = (
     ctx.db.prepare(`SELECT COUNT(*) AS n FROM inbound m ${join} ${whereSql}`).get(...params) as { n: number }

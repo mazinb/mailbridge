@@ -4,6 +4,7 @@ import type { Ctx } from "../context.js";
 import { nowIso, threadKeyFor } from "../db.js";
 import { acceptedRecipients, resolveTargets } from "../match.js";
 import { emitEvent } from "../events/store.js";
+import { recomputeProcessing } from "../recon/processing.js";
 
 
 function addrList(a: ParsedMail["to"]): string[] {
@@ -100,5 +101,6 @@ export async function processRawObject(ctx: Ctx, key: string): Promise<ProcessRe
   } else if (status === "quarantined") {
     await emitEvent(ctx, "email.quarantined", { emailId, source: "inbound", subject: parsed.subject ?? null, data: { from, to, verdicts } });
   }
+  recomputeProcessing(ctx, emailId);
   return { emailId, status, deliveries: targets };
 }

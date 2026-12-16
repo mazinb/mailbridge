@@ -3,6 +3,7 @@ import type { EventRecord } from "../events/bus.js";
 import { nowIso } from "../db.js";
 import { runActionWithRetry, type ExecImpl } from "./actions.js";
 import { matchesWhen } from "./match.js";
+import { recomputeProcessing } from "../recon/processing.js";
 import type { Workflow } from "./schema.js";
 
 export interface WorkflowRunRow {
@@ -109,6 +110,7 @@ export class WorkflowEngine {
     } catch (e) {
       this.ctx.log("workflow_runs insert failed", { workflow: wf.name, error: e instanceof Error ? e.message : String(e) });
     }
+    if (event.email_id) recomputeProcessing(this.ctx, event.email_id);
   }
 
   runs(workflow?: string, limit = 50): WorkflowRunRow[] {

@@ -52,6 +52,9 @@ const INBOUND_EXTRA_COLUMNS: [string, string][] = [
   ["read_at", "TEXT"],
   ["thread_key", "TEXT"],
   ["deleted_at", "TEXT"],
+  ["processing_status", "TEXT"],
+  ["processing_error", "TEXT"],
+  ["processed_at", "TEXT"],
 ];
 
 /** SQLite FTS5 index over inbound subject/from/text, kept in sync by triggers. */
@@ -89,6 +92,33 @@ export function migrate(db: Db): void {
     const upd = db.prepare("UPDATE inbound SET thread_key=? WHERE id=?");
     for (const r of rows) upd.run(threadKeyFor(r.subject), r.id);
   }
+  // Backfill processing_status for rows imported before the columns existed
+  // (same precedence as recomputeProcessing: error > pending > processed). Only
+  // touches NULL rows, so re-running migrate() is a no-op.
+  db.exec(`
+    UPDATE inbound SET processing_status='skipped' WHERE processing_status IS NULL AND status IN ('ignored','quarantined');
+    UPDATE inbound SET processing_status='error',
+      processing_error=COALESCE(
+        (SELECT w.error FROM workflow_runs w JOIN events e ON e.id=w.event_id WHERE e.email_id=inbound.id AND w.status='failed' AND w.error IS NOT NULL ORDER BY w.id LIMIT 1),
+        (SELECT d.last_error FROM deliveries d WHERE d.email_id=inbound.id AND d.status='failed' AND d.last_error IS NOT NULL ORDER BY d.id LIMIT 1))
+    WHERE processing_status IS NULL AND (
+      EXISTS(SELECT 1 FROM workflow_runs w JOIN events e ON e.id=w.event_id WHERE e.email_id=inbound.id AND w.status='failed') OR
+      EXISTS(SELECT 1 FROM deliveries d WHERE d.email_id=inbound.id AND d.status='failed'));
+    UPDATE inbound SET processing_status='pending' WHERE processing_status IS NULL AND
+      EXISTS(SELECT 1 FROM deliveries d WHERE d.email_id=inbound.id AND d.status='pending');
+    UPDATE inbound SET processing_status='processed',
+      processed_at=(
+        SELECT MAX(x) FROM (
+          SELECT d.updated_at AS x FROM deliveries d WHERE d.email_id=inbound.id AND d.status='ok'
+          UNION ALL
+          SELECT w.ts AS x FROM workflow_runs w JOIN events e ON e.id=w.event_id WHERE e.email_id=inbound.id AND w.status='ok'
+        )
+      )
+    WHERE processing_status IS NULL AND (
+      EXISTS(SELECT 1 FROM deliveries d WHERE d.email_id=inbound.id AND d.status='ok') OR
+      EXISTS(SELECT 1 FROM workflow_runs w JOIN events e ON e.id=w.event_id WHERE e.email_id=inbound.id AND w.status='ok'));
+    UPDATE inbound SET processing_status='unprocessed' WHERE processing_status IS NULL;
+  `);
 }
 
 export function openDb(path: string): Db {

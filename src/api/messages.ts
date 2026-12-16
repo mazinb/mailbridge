@@ -19,6 +19,9 @@ function publicMessage(ctx: Ctx, id: string, full: boolean): Record<string, unkn
     read: !!m.read_at,
     read_at: m.read_at,
     deleted_at: m.deleted_at,
+    processing_status: m.processing_status,
+    processing_error: m.processing_error,
+    processed_at: m.processed_at,
     size: m.size,
     has_html: !!m.html,
     has_text: !!m.text,
@@ -53,7 +56,8 @@ export function messagesRoutes(ctx: Ctx): Hono<AuthVars> {
     const q = c.req.query("q") ?? undefined;
     const unreadOnly = c.req.query("unread") === "1";
     const includeDeleted = c.req.query("deleted") === "1";
-    const { rows, total } = listMessages(ctx, { limit, offset: (page - 1) * limit, q, unreadOnly });
+    const processingStatus = c.req.query("processing_status") ?? undefined;
+    const { rows, total } = listMessages(ctx, { limit, offset: (page - 1) * limit, q, unreadOnly, processingStatus });
     const data = rows
       .filter((m) => includeDeleted || !m.deleted_at)
       .map((m) => publicMessage(ctx, m.id, false)!);
