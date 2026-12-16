@@ -14,10 +14,12 @@ import { processRawObject } from "../src/inbound/process.js";
 import { LocalStore } from "../src/inbound/store.js";
 import { LogSender } from "../src/send/log.js";
 import { buildMime } from "../src/send/mime.js";
+import { PG_URL, pgStore } from "./pgstore.js";
+import type { Db } from "../src/store/db/types.js";
 
 const KEY = "mb_admin";
 
-function makeCtx(fetchImpl: typeof fetch = fetch, cfgYaml?: string) {
+function makeCtx(fetchImpl: typeof fetch = fetch, cfgYaml?: string, dbx?: Db) {
   const cfg = parseConfig(
     cfgYaml ??
       `
@@ -38,6 +40,7 @@ routes:
   const ctx: Ctx = {
     cfg,
     db: openDb(":memory:"),
+    dbx,
     store,
     sender: new LogSender(),
     bus: new EventBus(),
@@ -280,6 +283,69 @@ describe("events API", () => {
     const got = await app.request(`/v1/events/${rec!.id}`, { headers: auth });
     expect(got.status).toBe(200);
     expect(((await got.json()) as { object: string; id: string }).id).toBe(rec!.id);
+    expect((await app.request("/v1/events/evt_missing", { headers: auth })).status).toBe(404);
+  });
+});
+
+describe.skipIf(!PG_URL)("events store on pg (recon P5)", () => {
+  it("emitEvent persists through the events repo; /v1/events reads serve identical shapes from pg", async () => {
+    const pg = (await pgStore())!;
+    const ctx = makeCtx(undefined, undefined, pg.db);
+    const app = createApp(ctx);
+
+    // emit path: insert lands in pg AND the bus still publishes (SSE fan-out source).
+    const seen: string[] = [];
+    ctx.bus.on("email.sent", (e) => void seen.push(e.id));
+    for (let i = 0; i < 3; i++) {
+      await emitEvent(ctx, "email.received", { emailId: `e${i}`, source: "inbound", subject: `s${i}`, data: { i } });
+      await new Promise((r) => setTimeout(r, 2)); // distinct ts so the ordering assert is deterministic
+    }
+    const sent = await emitEvent(ctx, "email.sent", { emailId: "s1", source: "api", subject: "sent", data: { ok: 1 } });
+    expect(sent).not.toBeNull();
+    expect(seen).toEqual([sent!.id]);
+
+    // raw pg row: data_json is a real jsonb object (never a pre-stringified string), ts is timestamptz
+    const raw = (await pg.db.one(
+      "SELECT data_json, pg_typeof(ts)::text AS ts_kind FROM events WHERE id = $1",
+      [sent!.id],
+    )) as { data_json: unknown; ts_kind: string };
+    expect(raw.ts_kind).toBe("timestamp with time zone");
+    expect(raw.data_json).toEqual({ ok: 1 });
+
+    // list endpoint: identical envelope + record shape as the sqlite legs
+    const noAuth = await app.request("/v1/events");
+    expect(noAuth.status).toBe(401);
+    const page = (await (await app.request("/v1/events?limit=2", { headers: auth })).json()) as {
+      object: string;
+      has_more: boolean;
+      data: { id: string; type: string; ts: string; email_id: string | null; source: string; subject: string | null; data: Record<string, unknown> }[];
+    };
+    expect(page.object).toBe("list");
+    expect(page.has_more).toBe(true);
+    expect(page.data).toHaveLength(2);
+    for (const rec of [...page.data]) {
+      expect(Object.keys(rec).sort()).toEqual(["data", "email_id", "id", "source", "subject", "ts", "type"]);
+      expect(typeof rec.ts).toBe("string");
+      expect(new Date(rec.ts).toISOString()).toBe(rec.ts); // normalized ISO, not a Date
+      expect(typeof rec.data).toBe("object");
+    }
+    expect(page.data.map((r) => r.type)).toEqual(["email.sent", "email.received"]); // ts DESC
+
+    // filters: type, past since (text param vs timestamptz), future since
+    const filtered = (await (await app.request("/v1/events?type=email.sent", { headers: auth })).json()) as { data: { type: string }[] };
+    expect(filtered.data.map((x) => x.type)).toEqual(["email.sent"]);
+    const sincePast = (await (await app.request(`/v1/events?since=${new Date(Date.now() - 60_000).toISOString()}`, { headers: auth })).json()) as { data: unknown[] };
+    expect(sincePast.data).toHaveLength(4);
+    const sinceFuture = (await (await app.request(`/v1/events?since=${new Date(Date.now() + 60_000).toISOString()}`, { headers: auth })).json()) as { data: unknown[] };
+    expect(sinceFuture.data).toHaveLength(0);
+
+    // single fetch + 404 through the repo read
+    const got = await app.request(`/v1/events/${sent!.id}`, { headers: auth });
+    expect(got.status).toBe(200);
+    const one = (await got.json()) as { object: string; id: string; data: Record<string, unknown> };
+    expect(one.object).toBe("event");
+    expect(one.id).toBe(sent!.id);
+    expect(one.data).toEqual({ ok: 1 });
     expect((await app.request("/v1/events/evt_missing", { headers: auth })).status).toBe(404);
   });
 });
