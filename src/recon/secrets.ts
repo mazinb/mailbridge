@@ -28,6 +28,10 @@ function dec(key: Buffer, row: { ciphertext: string; iv: string; tag: string }):
   return Buffer.concat([d.update(Buffer.from(row.ciphertext, "base64")), d.final()]).toString("utf8");
 }
 
+/** AEAD primitives shared with the per-user webhooks store (T13): same key, same format. */
+export const encryptWithSecretsKey = enc;
+export const decryptWithSecretsKey = dec;
+
 export async function createSecret(ctx: Ctx, userId: string, name: string, value: string, kind = "pdf_password"): Promise<SecretMeta> {
   const key = secretsKey(ctx);
   if (!key) throw new Error("secrets_disabled");

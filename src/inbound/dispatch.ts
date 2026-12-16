@@ -5,6 +5,7 @@ import { signSvix } from "../svix.js";
 import { buildReceivedPayload } from "./payload.js";
 import { emitEvent } from "../events/store.js";
 import { recomputeProcessing } from "../recon/processing.js";
+import { webhookTargetEndpoint } from "../recon/webhooks.js";
 import { dbx } from "../store/repos/dbx.js";
 import { dueDeliveries, failDelivery, markDeliveryOk, rescheduleDelivery, requeueDeliveries } from "../store/repos/deliveries.js";
 
@@ -19,27 +20,48 @@ export async function deliverDue(ctx: Ctx, now = Date.now()): Promise<number> {
 }
 
 async function attempt(ctx: Ctx, d: { id: number; email_id: string; target: string; attempts: number }, now: number): Promise<void> {
-  const target = ctx.cfg.targets[d.target];
   let httpStatus: number | null = null;
   let error: string | null = null;
+  let url: string;
+  let headers: Record<string, string>;
+  let body: string;
   try {
-    if (!target) throw new Error("target not configured: " + d.target);
-    const payload = await buildReceivedPayload(ctx, d.email_id, target);
-    const secret = resolveSecret(target, ctx.env);
-    const headers: Record<string, string> = { "content-type": "application/json", "user-agent": "mailbridge/0.1" };
-    let body: string;
-    if (target.type === "ingest") {
-      // Normalized shape accepted by Zoro's /api/mobile/mailbox/ingest.
-      body = JSON.stringify({ emailId: d.email_id, from: payload.data.from, to: payload.data.to, cc: payload.data.cc, received_for: payload.data.received_for, subject: payload.data.subject, attachments: payload.data.attachments });
-      if (secret) headers["authorization"] = "Bearer " + secret;
-    } else {
+    if (d.target.startsWith("wh:")) {
+      // T13 per-user webhook target: payload from the shared builder, Svix-signed
+      // with the webhook's decrypted whsec_ secret. Same retry ladder as cfg targets.
+      const wh = await webhookTargetEndpoint(ctx, d.target.slice(3));
+      if (!wh) throw new Error("webhook target unavailable: " + d.target);
+      const payload = await buildReceivedPayload(ctx, d.email_id);
       body = JSON.stringify(payload);
       const ts = Math.floor(now / 1000);
-      headers["svix-id"] = d.email_id;
-      headers["svix-timestamp"] = String(ts);
-      if (secret) headers["svix-signature"] = signSvix({ id: d.email_id, timestamp: ts, body, secrets: secret.split(",").map((s) => s.trim()) });
+      url = wh.url;
+      headers = {
+        "content-type": "application/json",
+        "user-agent": "mailbridge/0.1",
+        "svix-id": d.email_id,
+        "svix-timestamp": String(ts),
+        "svix-signature": signSvix({ id: d.email_id, timestamp: ts, body, secrets: [wh.secret] }),
+      };
+    } else {
+      const target = ctx.cfg.targets[d.target];
+      if (!target) throw new Error("target not configured: " + d.target);
+      const payload = await buildReceivedPayload(ctx, d.email_id, target);
+      const secret = resolveSecret(target, ctx.env);
+      headers = { "content-type": "application/json", "user-agent": "mailbridge/0.1" };
+      if (target.type === "ingest") {
+        // Normalized shape accepted by Zoro's /api/mobile/mailbox/ingest.
+        body = JSON.stringify({ emailId: d.email_id, from: payload.data.from, to: payload.data.to, cc: payload.data.cc, received_for: payload.data.received_for, subject: payload.data.subject, attachments: payload.data.attachments });
+        if (secret) headers["authorization"] = "Bearer " + secret;
+      } else {
+        body = JSON.stringify(payload);
+        const ts = Math.floor(now / 1000);
+        headers["svix-id"] = d.email_id;
+        headers["svix-timestamp"] = String(ts);
+        if (secret) headers["svix-signature"] = signSvix({ id: d.email_id, timestamp: ts, body, secrets: secret.split(",").map((s) => s.trim()) });
+      }
+      url = target.url;
     }
-    const res = await ctx.fetch(target.url, { method: "POST", headers, body, signal: AbortSignal.timeout(15000) });
+    const res = await ctx.fetch(url, { method: "POST", headers, body, signal: AbortSignal.timeout(15000) });
     httpStatus = res.status;
     if (!res.ok) error = `HTTP ${res.status}`;
   } catch (e) {

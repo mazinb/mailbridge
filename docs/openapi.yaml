@@ -163,6 +163,37 @@ paths:
       summary: Delete (soft) a secret
       parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
       responses: { '200': { description: '{ok:true}' } }
+  /v1/webhooks:
+    get:
+      tags: [recon-webhooks]
+      summary: List per-user webhooks (own; admin/system sees all)
+      responses: { '200': { description: '{data:[Webhook]}' } }
+    post:
+      tags: [recon-webhooks]
+      summary: 'Create a webhook {url, events:[email.received|message.processed|message.error], mailbox_ids?}; mailbox_ids null/[] = every mailbox I own. Returns the whsec_ signing secret exactly once (stored AES-256-GCM-encrypted).'
+      responses: { '201': { description: 'Webhook + secret' }, '422': { description: validation error }, '503': { description: secrets_disabled (MAILBRIDGE_SECRETS_KEY unset) } }
+  /v1/webhooks/{id}:
+    get:
+      tags: [recon-webhooks]
+      summary: Get one webhook (secret never included)
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses: { '200': { description: Webhook }, '404': { description: not found / not yours } }
+    patch:
+      tags: [recon-webhooks]
+      summary: 'Update a webhook {url?, events?, mailbox_ids?, enabled?}'
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses: { '200': { description: Webhook }, '404': { description: not found / not yours } }
+    delete:
+      tags: [recon-webhooks]
+      summary: Delete (soft) a webhook
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses: { '200': { description: '{ok:true}' } }
+  /v1/webhooks/{id}/test:
+    post:
+      tags: [recon-webhooks]
+      summary: Send one signed sample event to the endpoint (svix headers; not queued as a delivery)
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses: { '200': { description: '{ok, status?} or {ok:false, error}' }, '503': { description: secrets_disabled } }
   /v1/messages/{id}/derived:
     get:
       tags: [recon-rules]

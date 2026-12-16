@@ -211,7 +211,8 @@ routes:
       t += 100_000_000; // 100 ks in ms: exceeds every single backoff entry (max 86400 s), so the next attempt is always due
     }
     expect(calls).toBe(9); // initial attempt + 8 retries, then permanent failure
-    expect(seen).toEqual(["delivery.failed"]);
+    // delivery.failed plus the T13 processing transition event (pending -> error)
+    expect(seen).toEqual(["delivery.failed", "message.error"]);
     const row = ctx.db.prepare("SELECT email_id, data_json FROM events WHERE type='delivery.failed'").get() as { email_id: string; data_json: string };
     expect(JSON.parse(row.data_json)).toMatchObject({ target: "zoro", attempts: 9 });
     expect(row.email_id).toBeTruthy();

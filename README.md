@@ -134,6 +134,7 @@ No API key needed — the HMAC authenticates the caller. Bodies over 25 MiB get 
 - **Mailbox JSON API**: `GET /v1/messages` (list/search, unread first), `GET /v1/messages/{id}`, `POST /v1/messages/{id}/read`, `DELETE /v1/messages/{id}` (soft) — admin scope; see `docs/openapi.yaml`.
 - Schema migrations (`src/db.ts`) are idempotent: FTS5 index + triggers, plus guarded `ALTER TABLE` adding `read_at` / `thread_key` / `deleted_at` to `inbound`.
 - Hard bounces and complaints are suppressed automatically; sends to suppressed addresses return `suppressed` without calling SES.
+- **Per-user webhooks (T13, 2026-12-16)**: recon users manage `POST/GET/PATCH/DELETE /v1/webhooks` + `POST /v1/webhooks/{id}/test` (Svix-signed sample). Subscribes to `email.received` / `message.processed` / `message.error` scoped to the owner's mailboxes (`mailbox_ids` null = all); deliveries ride the existing retry pipeline as `wh:<id>` targets, signed per endpoint with a `whsec_` secret (AES-256-GCM at rest, needs `MAILBRIDGE_SECRETS_KEY`, else `503 secrets_disabled`). Schema: `src/db.ts` + `migrations/pg/0003_webhooks.sql`.
 
 ## Storage: Postgres (default) and SQLite fallback
 All store access goes through the dialect-neutral repositories in `src/store/repos/` (`Db` interface in `src/store/db/`); the adapter is picked per process.

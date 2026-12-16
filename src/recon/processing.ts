@@ -1,5 +1,6 @@
 import type { Ctx } from "../context.js";
 import { nowIso } from "../db.js";
+import { emitEvent } from "../events/store.js";
 import { dbx } from "../store/repos/dbx.js";
 import { deliveryStatesForEmail } from "../store/repos/deliveries.js";
 import { ruleRunStatusesForEmail } from "../store/repos/rules.js";
@@ -62,8 +63,16 @@ export async function recomputeProcessing(ctx: Ctx, emailId: string): Promise<vo
 }
 
 async function setProcessing(ctx: Ctx, emailId: string, status: ProcessingStatus, error: string | null = null, processedAt: string | null = null): Promise<void> {
-  await dbx(ctx).query(
+  const db = dbx(ctx);
+  const prevRow = (await db.one("SELECT processing_status FROM inbound WHERE id = $1", [emailId])) as { processing_status: string | null } | undefined;
+  await db.query(
     "UPDATE inbound SET processing_status = $1, processing_error = $2, processed_at = COALESCE($3, processed_at) WHERE id = $4",
     [status, error, processedAt, emailId],
   );
+  // T13 lifecycle events, emitted exactly on transition out of the previous
+  // status: the single processing writer is also the single emit point, so
+  // idempotent recomputes never re-announce (and never spam the webhook fan-out).
+  if (!prevRow || prevRow.processing_status === status) return;
+  if (status === "processed") await emitEvent(ctx, "message.processed", { emailId, source: "processing" });
+  else if (status === "error") await emitEvent(ctx, "message.error", { emailId, source: "processing", data: { error: error ?? null } });
 }

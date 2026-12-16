@@ -22,7 +22,7 @@ export interface PgStore {
  *  references it). login_tokens has no FK to users (magic links may predate the
  *  user row), so it is truncated explicitly (recon P7). */
 const STORE_TABLES =
-  "inbound, attachments, deliveries, events, email_tags, message_mailboxes, mailboxes, users, login_tokens, rules, secrets, rule_runs, derived_attachments, sends, idempotency, suppressions";
+  "inbound, attachments, deliveries, events, email_tags, message_mailboxes, mailboxes, users, login_tokens, rules, secrets, rule_runs, derived_attachments, webhooks_user, sends, idempotency, suppressions";
 
 /**
  * Handle for a pg leg: ensures the schema is migrated and the store tables are

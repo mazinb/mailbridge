@@ -80,6 +80,16 @@ CREATE INDEX IF NOT EXISTS idx_message_mailboxes_mailbox ON message_mailboxes(ma
 CREATE INDEX IF NOT EXISTS idx_message_mailboxes_email ON message_mailboxes(email_id);
 `;
 
+/** T13 per-user webhooks. secret_enc is a JSON blob with the AES-256-GCM parts of the whsec_ key. */
+const WEBHOOKS_SCHEMA = `
+CREATE TABLE IF NOT EXISTS webhooks_user (
+  id TEXT PRIMARY KEY, user_id TEXT NOT NULL, url TEXT NOT NULL,
+  events_json TEXT NOT NULL DEFAULT '[]', mailbox_ids_json TEXT,
+  secret_enc TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL, deleted_at TEXT);
+CREATE INDEX IF NOT EXISTS webhooks_user_user_id_idx ON webhooks_user(user_id);
+`;
+
 /** Columns added after the initial schema. ALTERs are guarded so migrate() is idempotent. */
 const INBOUND_EXTRA_COLUMNS: [string, string][] = [
   ["read_at", "TEXT"],
@@ -113,6 +123,7 @@ export function threadKeyFor(subject: string | null | undefined): string {
 /** Idempotent schema evolution: extra columns, FTS index + backfill. Safe to run on every boot and repeatedly. */
 export function migrate(db: Db): void {
   db.exec(RECON_SCHEMA);
+  db.exec(WEBHOOKS_SCHEMA);
   const cols = new Set((db.prepare("PRAGMA table_info(inbound)").all() as { name: string }[]).map((c) => c.name));
   for (const [name, type] of INBOUND_EXTRA_COLUMNS) {
     if (!cols.has(name)) db.exec(`ALTER TABLE inbound ADD COLUMN ${name} ${type}`);

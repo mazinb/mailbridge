@@ -11,6 +11,8 @@ import { reconAuthRoutes } from "./recon/auth.js";
 import { googleAuthRoutes } from "./recon/google.js";
 import { rulesApiRoutes } from "./recon/rules-api.js";
 import { startRuleRunner } from "./recon/rule-runner.js";
+import { watchWebhookEvents } from "./recon/webhooks.js";
+import { webhooksApiRoutes } from "./recon/webhooks-api.js";
 import { workflowUiRoutes } from "./recon/ui/workflows.js";
 import { apiKeysRoutes } from "./recon/apikeys.js";
 import { appConnectRoutes } from "./recon/app-connect.js";
@@ -44,7 +46,9 @@ export function createApp(ctx: Ctx): Hono {
   app.route("/", reconAuthRoutes(ctx));
   app.route("/", googleAuthRoutes(ctx));
   app.route("/", rulesApiRoutes(ctx));
+  app.route("/", webhooksApiRoutes(ctx));
   startRuleRunner(ctx);
+  watchWebhookEvents(ctx);
   app.route("/", workflowUiRoutes(ctx));
   app.route("/", apiKeysRoutes(ctx));
   app.route("/", appConnectRoutes(ctx));

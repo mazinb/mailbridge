@@ -15,7 +15,9 @@ export type EventType =
   | "email.bounced"
   | "email.complained"
   | "email.delayed"
-  | "delivery.failed";
+  | "delivery.failed"
+  | "message.processed"
+  | "message.error";
 
 export interface EmitInput {
   emailId?: string | null;
@@ -27,6 +29,7 @@ export interface EmitInput {
 const EVENT_TYPES = new Set<string>([
   "email.received", "email.ignored", "email.quarantined", "email.sent",
   "email.delivered", "email.bounced", "email.complained", "email.delayed", "delivery.failed",
+  "message.processed", "message.error",
 ]);
 
 export const isKnownEvent = (t: string): boolean => EVENT_TYPES.has(t);
