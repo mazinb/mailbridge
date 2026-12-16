@@ -268,3 +268,10 @@ README + docs/RECON.md: Postgres setup, migrations, backup/restore, rollback.
 - **API contract:** docs/openapi.yaml + docs/RECON.md. Any endpoint shape change updates openapi.yaml in the same commit.
 
 Revised order: T11 (done) → R1 → R2 → R3 → P1 … P13 → T12 (API part only) → T13 → T14 (reworked) → T15.
+
+## Note Dec 16 12:53 +07 — new UI on main (2a6a8d5)
+- main was fast-forwarded to feat/recon-ui (2a6a8d5): new logged-in UI under src/recon/ui/** (layout.ts, mailboxes.ts, messages.ts, ui.ts), incl. raw + thread pages.
+- Every later ticket starts from the new main (git pull --ff-only before starting).
+- P9 (UI routes port): port src/recon/ui/** as they are now; keep look and behaviour unchanged. src/recon/ui/messages.ts lines ~41/59/73 use
+  `JOIN (SELECT rowid FROM inbound_fts WHERE inbound_fts MATCH ?) f ON f.rowid = m.rowid` and `ORDER BY ... m.rowid DESC`.
+  On Postgres there is no rowid: use the tsvector search (P4) and a stable tiebreaker (e.g. inbound.id or created_at) with the same ordering result.
