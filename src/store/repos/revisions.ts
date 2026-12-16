@@ -26,7 +26,7 @@ function jsonVal(v: unknown): unknown {
 
 export type RuleActorType = "user" | "hermes" | "system";
 export type RuleAuditAction = "rule.create" | "rule.update" | "rule.enable" | "rule.disable" | "rule.delete";
-export type RuleAuditSource = "form" | "api" | "toggle" | "ai_proposal" | "system";
+export type RuleAuditSource = "form" | "api" | "toggle" | "canvas" | "ai_proposal" | "system";
 
 export interface NewRuleRevision {
   rule_id: string;

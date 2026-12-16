@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import { getCookie } from "hono/cookie";
 import type { Ctx } from "../context.js";
 import { apiError } from "../auth.js";
@@ -157,17 +157,21 @@ export function uiRoutes(ctx: Ctx): Hono<SessionVars> {
   const app = new Hono<SessionVars>();
   const auth = requireSession(ctx);
 
-  app.get("/ui/static/htmx.min.js", (c) => {
+  const staticFile = (name: string, type: string) => (c: Context) => {
     // Vendored locally (no CDN): resolved next to the compiled module, with a src-tree fallback.
-    const primary = join(dirname(fileURLToPath(import.meta.url)), "static", "htmx.min.js");
+    const primary = join(dirname(fileURLToPath(import.meta.url)), "static", name);
     let body: Buffer;
     try {
       body = readFileSync(primary);
     } catch {
-      body = readFileSync(join(process.cwd(), "src", "ui", "static", "htmx.min.js"));
+      body = readFileSync(join(process.cwd(), "src", "ui", "static", name));
     }
-    return c.body(new Uint8Array(body), 200, { "content-type": "text/javascript; charset=utf-8", "cache-control": "public, max-age=86400" });
-  });
+    return c.body(new Uint8Array(body), 200, { "content-type": type, "cache-control": "public, max-age=86400" });
+  };
+  app.get("/ui/static/htmx.min.js", staticFile("htmx.min.js", "text/javascript; charset=utf-8"));
+  // Drawflow 0.0.59 (MIT, © Jero Soler) — vendored for the P3 workflow canvas editor.
+  app.get("/ui/static/drawflow.min.js", staticFile("drawflow.min.js", "text/javascript; charset=utf-8"));
+  app.get("/ui/static/drawflow.min.css", staticFile("drawflow.min.css", "text/css; charset=utf-8"));
 
   app.get("/ui/login", (c) => {
     const failed = c.req.query("error") ? `<p class="err">Invalid admin key.</p>` : "";

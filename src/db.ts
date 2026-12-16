@@ -105,7 +105,7 @@ CREATE TABLE IF NOT EXISTS rule_revisions (
   version INTEGER NOT NULL, snapshot_json TEXT NOT NULL, diff_json TEXT,
   actor_type TEXT NOT NULL CHECK (actor_type IN ('user','hermes','system')),
   actor_id TEXT NOT NULL,
-  source TEXT NOT NULL CHECK (source IN ('form','api','toggle','ai_proposal','system')),
+  source TEXT NOT NULL CHECK (source IN ('form','api','toggle','canvas','ai_proposal','system')),
   proposal_id TEXT, ts TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS rule_revisions_rule_id_idx ON rule_revisions(rule_id);
 CREATE INDEX IF NOT EXISTS rule_revisions_org_id_idx ON rule_revisions(org_id);
@@ -115,7 +115,7 @@ CREATE TABLE IF NOT EXISTS audit_log (
   actor_id TEXT NOT NULL,
   action TEXT NOT NULL CHECK (action IN ('rule.create','rule.update','rule.enable','rule.disable','rule.delete')),
   target_type TEXT NOT NULL, target_id TEXT NOT NULL, diff_json TEXT,
-  source TEXT CHECK (source IN ('form','api','toggle','ai_proposal','system')));
+  source TEXT CHECK (source IN ('form','api','toggle','canvas','ai_proposal','system')));
 CREATE INDEX IF NOT EXISTS audit_log_org_id_idx ON audit_log(org_id);
 CREATE INDEX IF NOT EXISTS audit_log_target_idx ON audit_log(target_type, target_id);
 `;
@@ -160,6 +160,7 @@ export function migrate(db: Db): void {
     if (!cols.has(name)) db.exec(`ALTER TABLE inbound ADD COLUMN ${name} ${type}`);
   }
   migrateWorkflowP1Columns(db);
+  migrateRuleSourceCanvas(db);
   const ftsMissing = !db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbound_fts'").get();
   db.exec(FTS_SCHEMA);
   if (ftsMissing) db.exec("INSERT INTO inbound_fts(inbound_fts) VALUES('rebuild')");
@@ -228,6 +229,36 @@ function migrateWorkflowP1Columns(db: Db): void {
     db.exec("CREATE INDEX IF NOT EXISTS rules_org_id_idx ON rules(org_id)");
     db.exec("UPDATE rules SET org_id = (SELECT om.org_id FROM org_members om WHERE om.user_id = rules.user_id AND om.role = 'owner' LIMIT 1) WHERE org_id IS NULL");
   }
+}
+
+/** P3: widen the revision/audit `source` CHECK to admit 'canvas' (sqlite cannot ALTER a CHECK; rebuild guarded). */
+function migrateRuleSourceCanvas(db: Db): void {
+  const rebuild = (table: string, cols: string, ddl: string, indexes: string[]): void => {
+    const row = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name=?").get(table) as { sql: string } | undefined;
+    if (!row || row.sql.includes("'canvas'")) return;
+    db.exec(`CREATE TABLE ${table}_p3 (id INTEGER PRIMARY KEY AUTOINCREMENT, ${ddl});
+INSERT INTO ${table}_p3 (${cols}) SELECT ${cols} FROM ${table};
+DROP TABLE ${table};
+ALTER TABLE ${table}_p3 RENAME TO ${table};`);
+    for (const ix of indexes) db.exec(`CREATE INDEX IF NOT EXISTS ${ix}`);
+  };
+  rebuild(
+    "rule_revisions",
+    "rule_id, org_id, version, snapshot_json, diff_json, actor_type, actor_id, source, proposal_id, ts",
+    `rule_id TEXT NOT NULL, org_id TEXT, version INTEGER NOT NULL, snapshot_json TEXT NOT NULL, diff_json TEXT,
+  actor_type TEXT NOT NULL CHECK (actor_type IN ('user','hermes','system')), actor_id TEXT NOT NULL,
+  source TEXT NOT NULL CHECK (source IN ('form','api','toggle','canvas','ai_proposal','system')), proposal_id TEXT, ts TEXT NOT NULL`,
+    ["rule_revisions_rule_id_idx ON rule_revisions(rule_id)", "rule_revisions_org_id_idx ON rule_revisions(org_id)"],
+  );
+  rebuild(
+    "audit_log",
+    "org_id, ts, actor_type, actor_id, action, target_type, target_id, diff_json, source",
+    `org_id TEXT, ts TEXT NOT NULL, actor_type TEXT NOT NULL CHECK (actor_type IN ('user','hermes','system')), actor_id TEXT NOT NULL,
+  action TEXT NOT NULL CHECK (action IN ('rule.create','rule.update','rule.enable','rule.disable','rule.delete')),
+  target_type TEXT NOT NULL, target_id TEXT NOT NULL, diff_json TEXT,
+  source TEXT CHECK (source IN ('form','api','toggle','canvas','ai_proposal','system'))`,
+    ["audit_log_org_id_idx ON audit_log(org_id)", "audit_log_target_idx ON audit_log(target_type, target_id)"],
+  );
 }
 
 export function openDb(path: string): Db {

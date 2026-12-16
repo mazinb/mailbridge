@@ -39,9 +39,12 @@ const isAdmin = (p: Principal) => p.kind === "system" || p.isAdmin;
 const actorOf = (p: Principal): { actor_type: "user" | "system"; actor_id: string } =>
   p.kind === "user" && p.userId ? { actor_type: "user", actor_id: p.userId } : { actor_type: "system", actor_id: "system" };
 
-/** Audit source for a service-layer mutation: the UI toggle path sends enabled-only patches. */
+/** Audit source for a service-layer mutation: the UI toggle path sends enabled-only patches;
+ * explicit callers (workflow canvas) may pass a trusted revision_source. */
+const AUDIT_SOURCES: readonly string[] = ["form", "api", "toggle", "canvas", "ai_proposal", "system"];
 const sourceFor = (body: Record<string, unknown>, fallback: RuleAuditSource): RuleAuditSource => {
-  const keys = Object.keys(body).filter((k) => k !== "base_version");
+  if (typeof body.revision_source === "string" && AUDIT_SOURCES.includes(body.revision_source)) return body.revision_source as RuleAuditSource;
+  const keys = Object.keys(body).filter((k) => k !== "base_version" && k !== "revision_source");
   return keys.length === 1 && keys[0] === "enabled" ? "toggle" : fallback;
 };
 
@@ -175,7 +178,7 @@ export async function createRule(ctx: Ctx, p: Principal, body: Record<string, un
     updated_at: now,
   });
   const rule = (await getRule(ctx, p, id))!;
-  await recordRevision(ctx, p, rule, "rule.create", "api", null);
+  await recordRevision(ctx, p, rule, "rule.create", sourceFor(body, "api"), null);
   return rule;
 }
 
