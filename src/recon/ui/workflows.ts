@@ -5,6 +5,7 @@ import type { Ctx } from "../../context.js";
 import { SESSION_COOKIE, principalFromCookie, type Principal } from "../principal.js";
 import { dbx } from "../../store/repos/dbx.js";
 import { listRuleRuns } from "../../store/repos/rules.js";
+import { listRuleRevisions } from "../../store/repos/revisions.js";
 import { createRule, deleteRule, getRule, listRules, RuleError, updateRule, type Rule } from "../rules.js";
 import { createSecret, deleteSecret, listSecrets, secretsKey } from "../secrets.js";
 import { ensureRulesSchema } from "../rules-schema.js";
@@ -31,7 +32,7 @@ async function myMailboxes(ctx: Ctx, p: Principal): Promise<MB[]> {
   return (await dbx(ctx).query("SELECT id, address, user_id FROM mailboxes WHERE user_id = $1 AND released_at IS NULL ORDER BY address", [p.userId ?? ""])) as unknown as MB[];
 }
 
-const STYLE = "<style>.wf-grid{display:grid;gap:1rem}.card{background:#fff;border:1px solid var(--line);border-radius:14px;padding:1rem 1.1rem}.card h2{font-size:1.02rem;margin:0 0 .6rem}.row{display:flex;gap:.6rem;align-items:center;flex-wrap:wrap}.muted{color:var(--muted)}.pill{display:inline-block;padding:.1rem .5rem;border-radius:99px;font-size:.76rem;background:var(--surface-2);border:1px solid var(--line)}.pill.ok{background:var(--ok-bg);color:var(--ok)}.pill.error{background:#fdecec;color:#b42318}.pill.stub{background:#fff6e0;color:#8a5a00}.wf-item{display:flex;justify-content:space-between;gap:.8rem;padding:.65rem 0;border-top:1px solid var(--line);align-items:center}.wf-item:first-child{border-top:0}.fld{display:grid;gap:.25rem;margin:.5rem 0}.fld input,.fld select{padding:.45rem .55rem;border:1px solid var(--line);border-radius:8px;font:inherit}.acts{display:grid;gap:.5rem}.act{display:grid;grid-template-columns:1.4rem minmax(15.5rem,max-content) minmax(0,1fr);gap:.5rem;align-items:center;padding:.45rem;border:1px dashed var(--line);border-radius:10px}.act select,.act input{padding:.45rem .55rem;border:1px solid var(--line);border-radius:8px;font:inherit;max-width:100%}.act .act-type{width:100%}.act .act-fields{display:flex;gap:.5rem;align-items:center;flex-wrap:wrap;min-width:0}.act .act-fields>*{flex:1 1 12rem;min-width:0}.act .act-fields [hidden]{display:none!important}.act .act-note{font-size:.84rem}@media (max-width:760px){.act{grid-template-columns:1.4rem minmax(0,1fr)}.act .act-fields{grid-column:2}}.tbl{width:100%;border-collapse:collapse;font-size:.9rem}.tbl td,.tbl th{padding:.45rem .4rem;border-top:1px solid var(--line);text-align:left;vertical-align:top}form.inline{display:inline}</style>";
+const STYLE = "<style>.wf-grid{display:grid;gap:1rem}.card{background:#fff;border:1px solid var(--line);border-radius:14px;padding:1rem 1.1rem}.card h2{font-size:1.02rem;margin:0 0 .6rem}.row{display:flex;gap:.6rem;align-items:center;flex-wrap:wrap}.muted{color:var(--muted)}.pill{display:inline-block;padding:.1rem .5rem;border-radius:99px;font-size:.76rem;background:var(--surface-2);border:1px solid var(--line)}.pill.ok{background:var(--ok-bg);color:var(--ok)}.pill.error{background:#fdecec;color:#b42318}.pill.stub{background:#fff6e0;color:#8a5a00}.wf-item{display:flex;justify-content:space-between;gap:.8rem;padding:.65rem 0;border-top:1px solid var(--line);align-items:center}.wf-item:first-child{border-top:0}.fld{display:grid;gap:.25rem;margin:.5rem 0}.fld input,.fld select{padding:.45rem .55rem;border:1px solid var(--line);border-radius:8px;font:inherit}.acts{display:grid;gap:.5rem}.act{display:grid;grid-template-columns:1.4rem minmax(15.5rem,max-content) minmax(0,1fr);gap:.5rem;align-items:center;padding:.45rem;border:1px dashed var(--line);border-radius:10px}.act select,.act input{padding:.45rem .55rem;border:1px solid var(--line);border-radius:8px;font:inherit;max-width:100%}.act .act-type{width:100%}.act .act-fields{display:flex;gap:.5rem;align-items:center;flex-wrap:wrap;min-width:0}.act .act-fields>*{flex:1 1 12rem;min-width:0}.act .act-fields [hidden]{display:none!important}.act .act-note{font-size:.84rem}@media (max-width:760px){.act{grid-template-columns:1.4rem minmax(0,1fr)}.act .act-fields{grid-column:2}}.tbl{width:100%;border-collapse:collapse;font-size:.9rem}.tbl td,.tbl th{padding:.45rem .4rem;border-top:1px solid var(--line);text-align:left;vertical-align:top}form.inline{display:inline}.dg{display:flex;flex-direction:column;max-width:32rem}.dg-link{width:2px;min-height:.65rem;background:var(--line);margin-left:1rem}.dg-node{border:1px solid var(--line);border-radius:10px;padding:.45rem .65rem;background:#fff}.dg-kind{font-size:.68rem;text-transform:uppercase;letter-spacing:.05em;color:var(--muted)}.dg-sub{font-size:.84rem;color:var(--muted);word-break:break-word}.dg-sm .dg-node{padding:.2rem .45rem;font-size:.78rem}.dg-sm .dg-link{min-height:.3rem}</style>";
 
 const ACTION_LABEL: Record<string, string> = { pdf_unlock: "Unlock PDF with stored password", parse: "Parse attachment (stub)", webhook: "Send to webhook", forward: "Forward to address", label: "Add label" };
 
@@ -43,6 +44,43 @@ function describeMatch(r: Rule): string {
   if (m.has_attachment) parts.push("has attachment");
   if (m.has_pdf) parts.push("has PDF");
   return parts.length ? parts.join(", ") : "any email";
+}
+
+// ---------- read-only diagram (P2): server-rendered vertical chain, no JS ----------
+
+const actionParam = (a: Record<string, unknown>): string => {
+  const t = String(a.type);
+  if (t === "webhook") return String(a.url ?? "");
+  if (t === "forward") return "to " + String(a.to ?? "");
+  if (t === "label") return "\u201c" + String(a.tag ?? "") + "\u201d";
+  if (t === "pdf_unlock") return "with a stored password";
+  return "";
+};
+
+function dgNode(kind: string, title: string, sub: string, status?: { status: string }): string {
+  return '<div class="dg-node"><div class="dg-kind">' + esc(kind) + "</div><div>" + esc(title) +
+    (sub ? '<div class="dg-sub">' + esc(sub) + "</div>" : "") +
+    (status ? ' <span class="pill ' + esc(status.status) + '">' + esc(status.status) + "</span>" : "") + "</div></div>";
+}
+
+const dgChain = (nodes: string[], compact?: boolean): string =>
+  '<div class="dg' + (compact ? " dg-sm" : "") + '">' + nodes.join('<div class="dg-link" aria-hidden="true"></div>') + "</div>";
+
+function diagramNodes(rule: Rule, triggerSub: string, runs?: Map<string, { status: string }>): string[] {
+  const nodes = [dgNode("trigger", "email.received", triggerSub), dgNode("conditions", describeMatch(rule), "all must match")];
+  rule.actions.forEach((a, i) => {
+    const rec = a as unknown as Record<string, unknown>;
+    nodes.push(dgNode("action " + (i + 1), ACTION_LABEL[String(rec.type)] ?? String(rec.type), actionParam(rec), runs?.get(String(rec.type))));
+  });
+  return nodes;
+}
+
+/** Latest rule_runs outcome per action type for this rule (rows come newest-first). */
+async function lastRunsByAction(ctx: Ctx, ruleId: string): Promise<Map<string, { status: string }>> {
+  const rows = await listRuleRuns(dbx(ctx), { rule_id: ruleId, limit: 50 });
+  const m = new Map<string, { status: string }>();
+  for (const r of rows) if (r.action && !m.has(r.action)) m.set(r.action, { status: r.status });
+  return m;
 }
 
 export function workflowUiRoutes(ctx: Ctx): Hono {
@@ -64,11 +102,17 @@ export function workflowUiRoutes(ctx: Ctx): Hono {
     const sections = mbs.map((mb) => {
       const rs = rules.filter((r) => r.mailbox_id === mb.id || (r.mailbox_id === null && r.user_id === mb.user_id));
       const items = rs.length
-        ? rs.map((r) => '<div class="wf-item"><div><a href="/workflows/' + esc(r.id) + '"><strong>' + esc(r.name) + "</strong></a> " +
-            (r.enabled ? '<span class="pill ok">on</span>' : '<span class="pill">off</span>') + (r.mailbox_id === null ? ' <span class="pill">all my mailboxes</span>' : "") +
-            '<div class="muted" style="font-size:.85rem">When email arrives · ' + esc(describeMatch(r)) + " · " + r.actions.length + " action" + (r.actions.length === 1 ? "" : "s") + "</div></div>" +
-            '<div class="row"><a class="btn sm" href="/workflows/' + esc(r.id) + '">Edit</a>' +
-            '<form class="inline" method="post" action="/workflows/' + esc(r.id) + '/delete" onsubmit="return confirm(\'Delete this workflow?\')"><input type="hidden" name="csrf" value="' + esc(g.csrf) + '"><button class="btn sm">Delete</button></form></div></div>').join("")
+        ? rs.map((r) => {
+            const trig = r.mailbox_id ? (mbs.find((x) => x.id === r.mailbox_id)?.address ?? "mailbox") : "all my mailboxes";
+            return '<div class="wf-item"><div><a href="/workflows/' + esc(r.id) + '"><strong>' + esc(r.name) + "</strong></a> " +
+              (r.enabled ? '<span class="pill ok">on</span>' : '<span class="pill">off</span>') + (r.mailbox_id === null ? ' <span class="pill">all my mailboxes</span>' : "") +
+              '<div class="muted" style="font-size:.85rem">When email arrives · ' + esc(describeMatch(r)) + " · " + r.actions.length + " action" + (r.actions.length === 1 ? "" : "s") + "</div>" +
+              dgChain(diagramNodes(r, trig), true) + "</div>" +
+              '<div class="row"><form class="inline" method="post" action="/workflows/' + esc(r.id) + '/toggle"><input type="hidden" name="csrf" value="' + esc(g.csrf) + '"><button class="btn sm">' + (r.enabled ? "Turn off" : "Turn on") + "</button></form>" +
+              '<a class="btn sm" href="/workflows/' + esc(r.id) + '/history">History</a>' +
+              '<a class="btn sm" href="/workflows/' + esc(r.id) + '">Edit</a>' +
+              '<form class="inline" method="post" action="/workflows/' + esc(r.id) + '/delete" onsubmit="return confirm(\'Delete this workflow?\')"><input type="hidden" name="csrf" value="' + esc(g.csrf) + '"><button class="btn sm">Delete</button></form></div></div>';
+          }).join("")
         : '<p class="muted">No workflows for this mailbox yet.</p>';
       return '<section class="card"><div class="row" style="justify-content:space-between"><h2>' + esc(mb.address) + (isAdmin(g.p) && mb.owner ? ' <span class="muted" style="font-weight:400">· ' + esc(mb.owner) + "</span>" : "") +
         '</h2><a class="btn sm primary" href="/workflows/new?mailbox=' + esc(mb.id) + '">New workflow</a></div>' + items + "</section>";
@@ -80,7 +124,7 @@ export function workflowUiRoutes(ctx: Ctx): Hono {
   });
 
   // ---------- Builder ----------
-  const builder = async (g: { p: Principal; csrf: string }, r: Rule | null, mailboxPrefill: string | null, error?: string) => {
+  const builder = async (g: { p: Principal; csrf: string }, r: Rule | null, mailboxPrefill: string | null, error?: string, header?: string) => {
     const mbs = await myMailboxes(ctx, g.p);
     const ownerId = r ? r.user_id : g.p.userId ?? "";
     const secrets = needUser(g.p) || r ? await listSecrets(ctx, ownerId) : [];
@@ -104,7 +148,7 @@ export function workflowUiRoutes(ctx: Ctx): Hono {
     }).join("");
     const action = r ? "/workflows/" + esc(r.id) : "/workflows";
     return STYLE + '<main class="wrap"><p><a href="/workflows">← Workflows</a></p><h1>' + (r ? "Edit workflow" : "New workflow") + "</h1>" +
-      (error ? '<p class="pill error">' + esc(error) + "</p>" : "") +
+      (error ? '<p class="pill error">' + esc(error) + "</p>" : "") + (header ?? "") +
       '<form method="post" action="' + action + '" class="wf-grid"><input type="hidden" name="csrf" value="' + esc(g.csrf) + '">' +
       '<section class="card"><h2>Trigger</h2><div class="row"><span class="pill">email.received</span><span>on</span><select name="mailbox_id" class="fld">' + mbOpts + "</select></div>" +
       '<div class="row"><label class="fld" style="flex:1">Name<input name="name" required maxlength="80" value="' + esc(r?.name ?? "") + '" placeholder="e.g. Bank statements"></label>' +
@@ -173,8 +217,58 @@ export function workflowUiRoutes(ctx: Ctx): Hono {
     if (!g) return c.redirect("/login", 302);
     const r = await getRule(ctx, g.p, c.req.param("id"));
     if (!r) return c.text("Workflow not found", 404);
-    return c.html(page("Edit workflow", "", await builder(g, r, null), { principal: g.p, active: "workflows" }));
+    const runs = await lastRunsByAction(ctx, r.id);
+    let trig = "all mailboxes";
+    if (r.mailbox_id) {
+      const row = await dbx(ctx).one("SELECT address FROM mailboxes WHERE id = $1", [r.mailbox_id]);
+      trig = String(row?.address ?? r.mailbox_id);
+    }
+    const toggleBtn = '<form class="inline" method="post" action="/workflows/' + esc(r.id) + '/toggle"><input type="hidden" name="csrf" value="' + esc(g.csrf) + '"><button class="btn sm">' + (r.enabled ? "Turn off" : "Turn on") + "</button></form>";
+    const header = '<div class="row" style="margin:.2rem 0 .8rem">' + (r.enabled ? '<span class="pill ok">on</span>' : '<span class="pill">off</span>') + toggleBtn +
+      '<a class="btn sm" href="/workflows/' + esc(r.id) + '/history">History</a></div>' +
+      '<section class="card" style="margin-bottom:1rem"><h2>Diagram <span class="muted" style="font-weight:400">(read-only)</span></h2>' + dgChain(diagramNodes(r, trig, runs)) + "</section>";
+    return c.html(page("Edit workflow", "", await builder(g, r, null, undefined, header), { principal: g.p, active: "workflows" }));
   });
+
+  // ---------- One-tap enable/disable (P2): direct change through updateRule, so the
+  // revision (source toggle), audit row (rule.enable/rule.disable), version bump and
+  // actor all come from the shared P1 service path — no second mutation path.
+  app.post("/workflows/:id/toggle", async (c) => {
+    const g = await gate(c);
+    if (!g) return c.redirect("/login", 302);
+    const b = (await c.req.parseBody()) as Record<string, unknown>;
+    if (!csrfOk(ctx, g.raw, b.csrf)) return c.text("Forbidden: missing or invalid CSRF token", 403);
+    const r = await getRule(ctx, g.p, c.req.param("id"));
+    if (!r) return c.text("Workflow not found", 404);
+    await updateRule(ctx, g.p, r.id, { enabled: !r.enabled });
+    return c.redirect("/workflows?msg=" + encodeURIComponent(r.enabled ? "Workflow disabled" : "Workflow enabled"), 302);
+  });
+
+  // ---------- History (P2): rule_revisions, newest first, scoped like the rule ----------
+  app.get("/workflows/:id/history", async (c) => {
+    const g = await gate(c);
+    if (!g) return c.redirect("/login", 302);
+    const r = await getRule(ctx, g.p, c.req.param("id"));
+    if (!r) return c.text("Workflow not found", 404);
+    const revs = await listRuleRevisions(dbx(ctx), r.id, 100);
+    const emails = Object.fromEntries(
+      (await dbx(ctx).query("SELECT id, email FROM users")).map((u) => [String(u.id), String(u.email)]),
+    );
+    const trunc = (v: unknown): string => {
+      const s = JSON.stringify(v) ?? "";
+      return s.length > 80 ? s.slice(0, 79) + "…" : s;
+    };
+    const fmtDiff = (d: Record<string, { before: unknown; after: unknown }> | null): string =>
+      d ? Object.entries(d).map(([k, v]) => "<div>" + esc(k) + ': <span class="muted">' + esc(trunc(v.before)) + " → " + esc(trunc(v.after)) + "</span></div>").join("") : '<span class="muted">—</span>';
+    const trs = revs.map((rev) => "<tr><td class=\"muted\">" + esc(fmtFull(rev.ts)) + "</td><td>v" + esc(rev.version) + "</td><td>" + esc(rev.actor_type) +
+      (rev.actor_type === "user" && emails[rev.actor_id] ? '<div class="muted">' + esc(emails[rev.actor_id]!) + "</div>" : rev.actor_id !== rev.actor_type ? '<div class="muted">' + esc(rev.actor_id) + "</div>" : "") +
+      "</td><td>" + esc(rev.source) + "</td><td>" + fmtDiff(rev.diff) + "</td></tr>").join("");
+    const main = STYLE + '<main class="wrap"><p><a href="/workflows/' + esc(r.id) + '">← ' + esc(r.name) + "</a></p><h1>History</h1><section class=\"card\">" +
+      (revs.length ? '<table class="tbl"><thead><tr><th>When</th><th>Version</th><th>By</th><th>Source</th><th>Changes</th></tr></thead><tbody>' + trs + "</tbody></table>" : '<p class="muted">No changes recorded yet.</p>') +
+      "</section></main>";
+    return c.html(page("Workflow history", "", main, { principal: g.p, active: "workflows" }));
+  });
+
   app.post("/workflows/:id", async (c) => {
     const g = await gate(c);
     if (!g) return c.redirect("/login", 302);
