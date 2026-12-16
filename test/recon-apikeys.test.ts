@@ -10,8 +10,11 @@ import { EventBus } from "../src/events/bus.js";
 import { LocalStore } from "../src/inbound/store.js";
 import { LogSender } from "../src/send/log.js";
 import { SESSION_COOKIE } from "../src/recon/principal.js";
+import { PG_URL, pgStore } from "./pgstore.js";
+import { sha256hex } from "../src/recon/principal.js";
+import type { Db } from "../src/store/db/types.js";
 
-function makeCtx(env: NodeJS.ProcessEnv = {}) {
+function makeCtx(env: NodeJS.ProcessEnv = {}, dbx?: Db) {
   const cfg = parseConfig(
     `
 server: { base_url: "http://mb.test" }
@@ -31,6 +34,7 @@ recon:
   const ctx: Ctx = {
     cfg,
     db: openDb(":memory:"),
+    dbx,
     store: new LocalStore(mkdtempSync(join(tmpdir(), "mb-keys-")), "http://mb.test", "file-secret"),
     sender: new LogSender(),
     bus: new EventBus(),
@@ -194,5 +198,60 @@ describe("recon api keys: create / list / revoke / principal chain", () => {
     migrate(ctx.db);
     migrate(ctx.db);
     expect(ctx.db.prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").all()).toEqual(before);
+  });
+});
+
+describe.skipIf(!PG_URL)("api keys + principal chain on pg (recon P7)", () => {
+  it("created key lands as a sha256 row on pg; bearer resolves and last_used_at throttles", async () => {
+    const pg = (await pgStore())!;
+    const app = createApp(makeCtx({}, pg.db));
+    const cookie = await login(app, "mazinbot26@gmail.com");
+    const res = await createKey(app, cookie, "pg-cli");
+    expect(res.status).toBe(201);
+    const body = (await json(res)) as { id: string; key: string; prefix: string };
+    const row = (await pg.db.one("SELECT key_hash, prefix, user_id, last_used_at FROM api_keys_user WHERE id = $1", [body.id]))!;
+    expect(row.key_hash).toBe(sha256hex(body.key)); // stored form is the sha256 of the presented key
+    expect(row.prefix).toBe(body.prefix);
+    expect(row.last_used_at).toBeNull();
+    const owner = (await pg.db.one("SELECT email FROM users WHERE id = $1", [row.user_id]))!;
+    expect(owner.email).toBe("mazinbot26@gmail.com");
+
+    // the pg row round-trips through the bearer principal chain
+    const me = await app.request("/v1/me", { headers: { authorization: `Bearer ${body.key}` } });
+    expect(me.status).toBe(200);
+    expect(await json(me)).toMatchObject({ kind: "user", email: "mazinbot26@gmail.com" });
+    const stamped = (await pg.db.one("SELECT last_used_at FROM api_keys_user WHERE id = $1", [body.id]))!.last_used_at;
+    expect(stamped).not.toBeNull();
+    // throttled: an immediate second use does not rewrite the stamp
+    await app.request("/v1/me", { headers: { authorization: `Bearer ${body.key}` } });
+    expect((await pg.db.one("SELECT last_used_at FROM api_keys_user WHERE id = $1", [body.id]))!.last_used_at).toEqual(stamped);
+    // the list endpoint still shows prefix-shaped rows only
+    const list = (await json(await app.request("/v1/api-keys", { headers: authed(cookie) }))) as { data: Record<string, unknown>[] };
+    expect(list.data).toHaveLength(1);
+    expect(list.data[0].id).toBe(body.id);
+  });
+
+  it("revoke, cookie-wins and legacy system key behave on pg exactly as on sqlite", async () => {
+    const pg = (await pgStore())!;
+    const ctx = makeCtx({ MAILBRIDGE_KEY_DEV: "dev-secret-value" }, pg.db);
+    const app = createApp(ctx);
+    const cookie = await login(app, "mazinbot26@gmail.com");
+    const { id, key } = (await json(await createKey(app, cookie))) as { id: string; key: string };
+
+    // session cookie wins over a stale bearer without touching the key row
+    const staleBefore = (await pg.db.one("SELECT last_used_at FROM api_keys_user WHERE id = $1", [id]))!.last_used_at;
+    const me = await app.request("/v1/me", { headers: { ...authed(cookie), authorization: "Bearer stale-not-a-key" } });
+    expect(me.status).toBe(200);
+    expect((await pg.db.one("SELECT last_used_at FROM api_keys_user WHERE id = $1", [id]))!.last_used_at).toEqual(staleBefore);
+
+    // legacy config key = system principal, no pg rows touched
+    const sys = await app.request("/v1/me", { headers: { authorization: "Bearer dev-secret-value" } });
+    expect(sys.status).toBe(200);
+    expect(await json(sys)).toEqual({ kind: "system", is_admin: true });
+
+    // revoke flips revoked_at on the pg row; the bearer stops resolving
+    expect((await app.request(`/v1/api-keys/${id}`, { method: "DELETE", headers: authed(cookie) })).status).toBe(200);
+    expect((await pg.db.one("SELECT revoked_at FROM api_keys_user WHERE id = $1", [id]))!.revoked_at).not.toBeNull();
+    expect((await app.request("/v1/me", { headers: { authorization: `Bearer ${key}` } })).status).toBe(401);
   });
 });

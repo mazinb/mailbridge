@@ -248,9 +248,9 @@ ${runs.length ? "" : `<tr><td colspan="6" class="empty">No rule runs for this me
 export function messagesUiRoutes(ctx: Ctx): Hono {
   const app = new Hono();
 
-  const gate = (cookie: string | undefined): { principal: Principal; raw: string } | undefined => {
+  const gate = async (cookie: string | undefined): Promise<{ principal: Principal; raw: string } | undefined> => {
     if (!cookie) return undefined;
-    const p = principalFromCookie(ctx, cookie);
+    const p = await principalFromCookie(ctx, cookie);
     return p ? { principal: p, raw: cookie } : undefined;
   };
 
@@ -261,8 +261,8 @@ export function messagesUiRoutes(ctx: Ctx): Hono {
   };
 
   // GET /mailboxes/:id — one mailbox's mail, searchable + status-filtered.
-  app.get("/mailboxes/:id", (c) => {
-    const g = gate(getCookie(c, SESSION_COOKIE));
+  app.get("/mailboxes/:id", async (c) => {
+    const g = await gate(getCookie(c, SESSION_COOKIE));
     if (!g) return c.redirect("/login", 302);
     const id = c.req.param("id");
     const row = ctx.db.prepare("SELECT id, address, display_name FROM mailboxes WHERE id = ?").get(id) as
@@ -279,8 +279,8 @@ export function messagesUiRoutes(ctx: Ctx): Hono {
   });
 
   // GET /messages/:id — detail view; owner-or-admin else 404 (same rule as the API).
-  app.get("/messages/:id", (c) => {
-    const g = gate(getCookie(c, SESSION_COOKIE));
+  app.get("/messages/:id", async (c) => {
+    const g = await gate(getCookie(c, SESSION_COOKIE));
     if (!g) return c.redirect("/login", 302);
     const m = visibleMessage(g.principal, c.req.param("id"));
     if (!m) return c.text("Message not found", 404);
@@ -289,7 +289,7 @@ export function messagesUiRoutes(ctx: Ctx): Hono {
 
   // GET /messages/:id/raw — original source as escaped text (download via the scoped API).
   app.get("/messages/:id/raw", async (c) => {
-    const g = gate(getCookie(c, SESSION_COOKIE));
+    const g = await gate(getCookie(c, SESSION_COOKIE));
     if (!g) return c.redirect("/login", 302);
     const m = visibleMessage(g.principal, c.req.param("id"));
     if (!m) return c.text("Message not found", 404);
@@ -312,8 +312,8 @@ ${raw ? `<pre class="rawtext">${esc(truncated ? raw.slice(0, LIMIT) : raw)}</pre
   });
 
   // GET /messages/:id/thread — all in-scope messages sharing this message's thread.
-  app.get("/messages/:id/thread", (c) => {
-    const g = gate(getCookie(c, SESSION_COOKIE));
+  app.get("/messages/:id/thread", async (c) => {
+    const g = await gate(getCookie(c, SESSION_COOKIE));
     if (!g) return c.redirect("/login", 302);
     const m = visibleMessage(g.principal, c.req.param("id"));
     if (!m) return c.text("Message not found", 404);

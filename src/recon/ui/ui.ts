@@ -179,15 +179,15 @@ ${recent.length ? '<p class="muted small" style="margin:.6rem .2rem">Showing the
 export function reconUiRoutes(ctx: Ctx): Hono {
   const app = new Hono();
 
-  app.get("/login", (c) => {
-    const p = principalFromCookie(ctx, getCookie(c, SESSION_COOKIE));
+  app.get("/login", async (c) => {
+    const p = await principalFromCookie(ctx, getCookie(c, SESSION_COOKIE));
     if (p) return c.redirect("/", 302);
     const devFallback = !c.req.header("cf-connecting-ip");
     return c.html(loginPage({ google: Boolean(ctx.env["GOOGLE_CLIENT_ID"] && ctx.env["GOOGLE_CLIENT_SECRET"]), devFallback }));
   });
 
-  app.get("/", (c) => {
-    const p = principalFromCookie(ctx, getCookie(c, SESSION_COOKIE));
+  app.get("/", async (c) => {
+    const p = await principalFromCookie(ctx, getCookie(c, SESSION_COOKIE));
     if (!p) return c.redirect("/login", 302);
     const admin = isAdminP(p);
 

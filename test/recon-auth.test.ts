@@ -9,9 +9,11 @@ import { openDb } from "../src/db.js";
 import { EventBus } from "../src/events/bus.js";
 import { LocalStore } from "../src/inbound/store.js";
 import { LogSender } from "../src/send/log.js";
-import { SESSION_COOKIE } from "../src/recon/principal.js";
+import { SESSION_COOKIE, sha256hex } from "../src/recon/principal.js";
+import { PG_URL, pgStore } from "./pgstore.js";
+import type { Db } from "../src/store/db/types.js";
 
-function makeCtx() {
+function makeCtx(dbx?: Db) {
   const cfg = parseConfig(`
 server: { base_url: "http://mb.test" }
 send: { provider: log }
@@ -24,6 +26,7 @@ recon:
   const ctx: Ctx = {
     cfg,
     db: openDb(":memory:"),
+    dbx,
     store: new LocalStore(mkdtempSync(join(tmpdir(), "mb-auth-")), "http://mb.test", "file-secret"),
     sender: new LogSender(),
     bus: new EventBus(),
@@ -172,5 +175,56 @@ describe("recon auth: magic link, sessions, /v1/me", () => {
     migrate(ctx.db);
     migrate(ctx.db);
     expect(ctx.db.prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").all()).toEqual(before);
+  });
+});
+
+describe.skipIf(!PG_URL)("recon auth store on pg (recon P7)", () => {
+  it("magic-link issue + redeem land as real pg rows; token is single-use; session authenticates", async () => {
+    const pg = (await pgStore())!;
+    const app = createApp(makeCtx(pg.db));
+    const res = await magicLink(app, "mazinbot26@gmail.com");
+    expect(res.status).toBe(202);
+    const token = (await pg.db.one("SELECT token_hash, expires_at, used_at FROM login_tokens"))!;
+    expect(String(token.token_hash)).toHaveLength(64); // sha256, never the plaintext
+    expect(token.used_at).toBeNull();
+    expect(token.expires_at).toBeInstanceOf(Date);
+
+    const link = String((await json(res)).dev_link).replace("https://recon.test", "");
+    const cb = await app.request(link, { redirect: "manual" });
+    expect(cb.status).toBe(302);
+    const cookie = cookieOf(cb);
+    expect(cookie).toBeTruthy();
+    // the token row is now used, and the user + session rows exist on pg
+    expect((await pg.db.one("SELECT used_at FROM login_tokens"))!.used_at).not.toBeNull();
+    const user = (await pg.db.one("SELECT id, email, is_admin FROM users WHERE email = $1", ["mazinbot26@gmail.com"]))!;
+    expect(user.is_admin).toBe(false);
+    const session = (await pg.db.one("SELECT id_hash, user_id FROM sessions"))!;
+    expect(String(session.id_hash)).toHaveLength(64);
+    expect(session.user_id).toBe(user.id);
+    // single-use: the second redeem loses
+    expect((await app.request(link, { redirect: "manual" })).status).toBe(400);
+    // the pg session authenticates /v1/me
+    const me = await app.request("/v1/me", { headers: { cookie: `${SESSION_COOKIE}=${cookie}` } });
+    expect(me.status).toBe(200);
+    expect(await json(me)).toMatchObject({ kind: "user", email: "mazinbot26@gmail.com", is_admin: false });
+  });
+
+  it("rate limit, expiry and logout-revoke all hit the pg rows", async () => {
+    const pg = (await pgStore())!;
+    const app = createApp(makeCtx(pg.db));
+    for (let i = 0; i < 7; i++) expect((await magicLink(app, "mazinbot26@gmail.com")).status).toBe(202);
+    expect(Number((await pg.db.one("SELECT COUNT(*)::int AS n FROM login_tokens WHERE email = $1", ["mazinbot26@gmail.com"]))!.n)).toBe(5);
+
+    // expired token -> 400 redeem
+    const link = String((await json(await magicLink(app, "mazin.biviji1@gmail.com"))).dev_link).replace("https://recon.test", "");
+    await pg.db.query("UPDATE login_tokens SET expires_at = now() - interval '1 hour' WHERE email = $1", ["mazin.biviji1@gmail.com"]);
+    expect((await app.request(link, { redirect: "manual" })).status).toBe(400);
+
+    // logout revokes the pg session row (fresh email: mazinbot26 burned its rate limit above)
+    const { cookie } = await login(app, "mazin.biviji1@gmail.com");
+    expect(cookie).toBeTruthy();
+    expect((await app.request("/auth/logout", { method: "POST", headers: { cookie: `${SESSION_COOKIE}=${cookie}` } })).status).toBe(200);
+    expect((await pg.db.one("SELECT revoked_at FROM sessions WHERE id_hash = $1", [sha256hex(cookie!)]))!.revoked_at).not.toBeNull();
+    expect((await app.request("/v1/me", { headers: { cookie: `${SESSION_COOKIE}=${cookie}` } })).status).toBe(401);
   });
 });

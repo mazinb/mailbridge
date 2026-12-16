@@ -3,6 +3,8 @@ import { Hono } from "hono";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import type { Ctx } from "../context.js";
 import { nowIso } from "../db.js";
+import { dbx } from "../store/repos/dbx.js";
+import { insertSession, upsertUserOnLogin } from "../store/repos/auth.js";
 import { SESSION_COOKIE, sha256hex } from "./principal.js";
 import { SESSION_TTL_S } from "./auth.js";
 import { authPage, mailLogo } from "./ui/layout.js";
@@ -121,20 +123,16 @@ export function googleAuthRoutes(ctx: Ctx, exchange: GoogleExchange = defaultExc
     if (!allowed.has(email)) return errorPage(email + " isn't on the access list yet. Ask Mazin to add it.", 403);
 
     const now = nowIso();
-    const isAdmin = ctx.cfg.recon.admins.map((e) => e.toLowerCase()).includes(email) ? 1 : 0;
-    let userId: string;
-    const existing = ctx.db.prepare("SELECT id FROM users WHERE email = ?").get(email) as { id: string } | undefined;
-    if (existing) {
-      ctx.db.prepare("UPDATE users SET is_admin = ?, last_login_at = ? WHERE id = ?").run(isAdmin, now, existing.id);
-      userId = existing.id;
-    } else {
-      userId = "usr_" + randomBytes(8).toString("hex");
-      ctx.db.prepare("INSERT INTO users (id, email, is_admin, created_at, last_login_at) VALUES (?, ?, ?, ?, ?)").run(userId, email, isAdmin, now, now);
-    }
+    const isAdmin = ctx.cfg.recon.admins.map((e) => e.toLowerCase()).includes(email);
+    const userId = await upsertUserOnLogin(dbx(ctx), "usr_" + randomBytes(8).toString("hex"), email, isAdmin, now);
     const sid = randomBytes(32).toString("base64url");
-    ctx.db
-      .prepare("INSERT INTO sessions (id_hash, user_id, expires_at, created_at, user_agent) VALUES (?, ?, ?, ?, ?)")
-      .run(sha256hex(sid), userId, new Date(Date.now() + SESSION_TTL_S * 1000).toISOString(), now, c.req.header("user-agent") ?? null);
+    await insertSession(dbx(ctx), {
+      id_hash: sha256hex(sid),
+      user_id: userId,
+      expires_at: new Date(Date.now() + SESSION_TTL_S * 1000).toISOString(),
+      created_at: now,
+      user_agent: c.req.header("user-agent") ?? null,
+    });
     setCookie(c, SESSION_COOKIE, sid, { path: "/", httpOnly: true, sameSite: "Lax", secure, maxAge: SESSION_TTL_S });
     return c.redirect("/", 302);
   });

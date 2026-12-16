@@ -47,16 +47,16 @@ function describeMatch(r: Rule): string {
 
 export function workflowUiRoutes(ctx: Ctx): Hono {
   const app = new Hono();
-  const gate = (c: Context) => {
+  const gate = async (c: Context) => {
     const raw = getCookie(c, SESSION_COOKIE);
-    const p = raw ? principalFromCookie(ctx, raw) : undefined;
+    const p = raw ? await principalFromCookie(ctx, raw) : undefined;
     return p && raw ? { p, raw, csrf: csrfFor(ctx, raw) } : undefined;
   };
   const needUser = (p: Principal) => p.kind === "user" && !!p.userId;
 
   // ---------- Workflows list ----------
   app.get("/workflows", async (c) => {
-    const g = gate(c);
+    const g = await gate(c);
     if (!g) return c.redirect("/login", 302);
     const mbs = await myMailboxes(ctx, g.p);
     const rules = await listRules(ctx, g.p);
@@ -136,12 +136,12 @@ export function workflowUiRoutes(ctx: Ctx): Hono {
   };
 
   app.get("/workflows/new", async (c) => {
-    const g = gate(c);
+    const g = await gate(c);
     if (!g) return c.redirect("/login", 302);
     return c.html(page("New workflow", "", await builder(g, null, c.req.query("mailbox") ?? null), { principal: g.p, active: "workflows" }));
   });
   app.post("/workflows", async (c) => {
-    const g = gate(c);
+    const g = await gate(c);
     if (!g) return c.redirect("/login", 302);
     const b = (await c.req.parseBody()) as Record<string, unknown>;
     if (!csrfOk(ctx, g.raw, b.csrf)) return c.text("Forbidden: missing or invalid CSRF token", 403);
@@ -156,7 +156,7 @@ export function workflowUiRoutes(ctx: Ctx): Hono {
 
   // ---------- Run history ----------
   app.get("/workflows/runs", async (c) => {
-    const g = gate(c);
+    const g = await gate(c);
     if (!g) return c.redirect("/login", 302);
     await ensureRulesSchema(ctx);
     const admin = isAdmin(g.p);
@@ -169,14 +169,14 @@ export function workflowUiRoutes(ctx: Ctx): Hono {
   });
 
   app.get("/workflows/:id", async (c) => {
-    const g = gate(c);
+    const g = await gate(c);
     if (!g) return c.redirect("/login", 302);
     const r = await getRule(ctx, g.p, c.req.param("id"));
     if (!r) return c.text("Workflow not found", 404);
     return c.html(page("Edit workflow", "", await builder(g, r, null), { principal: g.p, active: "workflows" }));
   });
   app.post("/workflows/:id", async (c) => {
-    const g = gate(c);
+    const g = await gate(c);
     if (!g) return c.redirect("/login", 302);
     const b = (await c.req.parseBody()) as Record<string, unknown>;
     if (!csrfOk(ctx, g.raw, b.csrf)) return c.text("Forbidden: missing or invalid CSRF token", 403);
@@ -191,7 +191,7 @@ export function workflowUiRoutes(ctx: Ctx): Hono {
     }
   });
   app.post("/workflows/:id/delete", async (c) => {
-    const g = gate(c);
+    const g = await gate(c);
     if (!g) return c.redirect("/login", 302);
     const b = (await c.req.parseBody()) as Record<string, unknown>;
     if (!csrfOk(ctx, g.raw, b.csrf)) return c.text("Forbidden: missing or invalid CSRF token", 403);
@@ -216,12 +216,12 @@ export function workflowUiRoutes(ctx: Ctx): Hono {
       '<section class="card" style="margin-top:1rem"><h2>Saved passwords</h2>' + (rows.length ? '<table class="tbl"><thead><tr><th>Name</th><th>Kind</th><th>Value</th><th>Added</th><th></th></tr></thead><tbody>' + trs + "</tbody></table>" : '<p class="muted">No passwords saved yet.</p>') + "</section></main>";
   };
   app.get("/secrets", async (c) => {
-    const g = gate(c);
+    const g = await gate(c);
     if (!g) return c.redirect("/login", 302);
     return c.html(page("PDF passwords", "", await secretsPage(g), { principal: g.p, active: "secrets" }));
   });
   app.post("/secrets", async (c) => {
-    const g = gate(c);
+    const g = await gate(c);
     if (!g) return c.redirect("/login", 302);
     const b = (await c.req.parseBody()) as Record<string, unknown>;
     if (!csrfOk(ctx, g.raw, b.csrf)) return c.text("Forbidden: missing or invalid CSRF token", 403);
@@ -233,7 +233,7 @@ export function workflowUiRoutes(ctx: Ctx): Hono {
     return c.html(page("PDF passwords", "", await secretsPage(g, flash), { principal: g.p, active: "secrets" }), flash.err ? 422 : 200);
   });
   app.post("/secrets/:id/delete", async (c) => {
-    const g = gate(c);
+    const g = await gate(c);
     if (!g) return c.redirect("/login", 302);
     const b = (await c.req.parseBody()) as Record<string, unknown>;
     if (!csrfOk(ctx, g.raw, b.csrf)) return c.text("Forbidden: missing or invalid CSRF token", 403);

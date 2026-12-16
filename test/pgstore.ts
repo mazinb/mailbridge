@@ -15,12 +15,15 @@ export interface PgStore {
   url: string;
 }
 
-/** Every table the inbound/ingest store path touches, plus users for the recon legs
- *  (pg legs mirror the sqlite auth store — see copyAccounts — so users must reset too);
+/** Every table the inbound/ingest store path touches, plus the recon auth tables
+ *  (P7: the ported auth store writes users/login_tokens/sessions/api_keys_user
+ *  through ctx.dbx, so pg legs must start from an empty auth graph);
  *  and the T12 workflow-rules tables (recon P6b). Truncated for a fresh slate per file.
  *  users CASCADE clears its dependents; events CASCADE clears workflow_runs (which
- *  references it). */
-const STORE_TABLES = "inbound, attachments, deliveries, events, email_tags, message_mailboxes, mailboxes, users, rules, secrets, rule_runs, derived_attachments";
+ *  references it). login_tokens has no FK to users (magic links may predate the
+ *  user row), so it is truncated explicitly (recon P7). */
+const STORE_TABLES =
+  "inbound, attachments, deliveries, events, email_tags, message_mailboxes, mailboxes, users, login_tokens, rules, secrets, rule_runs, derived_attachments";
 
 /**
  * Handle for a pg leg: ensures the schema is migrated and the store tables are
@@ -38,26 +41,17 @@ export async function pgStore(): Promise<PgStore | null> {
 }
 
 /**
- * Recon legs (P4) run principals/sessions/claims on the leg's sync sqlite auth
- * store (those flows are still legacy sync; P5 ports them) while the message
- * repos read pg — so the accounts the scope joins resolve
- * (message_mailboxes ⋈ mailboxes ⋈ users) must exist on both. Call after the
- * logins/claims and before the first ingest into pg.
+ * Recon legs (P4, reworked in P7): since the auth store moved behind dbx, the
+ * legs' logins/sessions land directly in pg (ctx.dbx) — users and sessions are
+ * already pg rows by the time this runs. Only mailbox claims are still legacy
+ * sync on the leg's sqlite store, so mirror just the mailboxes; the pg users
+ * they reference were created by the login upsert (email-keyed, stable ids
+ * across a file's its).
  */
 export async function copyAccounts(pg: Db, auth: DatabaseSync): Promise<void> {
-  // Legs share the file-level pg database across its(): reset the auth graph the
-  // mirror writes (users CASCADE clears sessions/api_keys/mailbox links) so the
-  // next it's fresh sqlite users (same emails, new ids) insert cleanly.
-  await pg.exec("TRUNCATE users, mailboxes RESTART IDENTITY CASCADE");
-  const users = auth
-    .prepare("SELECT id, email, is_admin, created_at, last_login_at FROM users")
-    .all() as { id: string; email: string; is_admin: number; created_at: string; last_login_at: string | null }[];
-  for (const u of users) {
-    await pg.query(
-      "INSERT INTO users (id, email, is_admin, created_at, last_login_at) VALUES ($1, $2, $3, $4, $5) ON CONFLICT (id) DO NOTHING",
-      [u.id, u.email, !!u.is_admin, u.created_at, u.last_login_at],
-    );
-  }
+  // mailboxes CASCADE clears message_mailboxes links from earlier its; users and
+  // their pg sessions must survive (the cookies issued by login() authenticate).
+  await pg.exec("TRUNCATE mailboxes RESTART IDENTITY CASCADE");
   const mailboxes = auth
     .prepare("SELECT id, user_id, local_part, domain, address, display_name, created_at, released_at FROM mailboxes")
     .all() as {

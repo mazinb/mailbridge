@@ -75,7 +75,7 @@ export async function publicMessage(ctx: Ctx, id: string, full: boolean): Promis
 function requireMessagePrincipal(ctx: Ctx): MiddlewareHandler<PrincipalVars> {
   return async (c, next) => {
     const bearer = /^Bearer\s+(.+)$/i.exec(c.req.header("authorization") ?? "")?.[1]?.trim();
-    const principal = principalFromCookie(ctx, getCookie(c, SESSION_COOKIE)) ?? principalFromBearerKey(ctx, bearer);
+    const principal = (await principalFromCookie(ctx, getCookie(c, SESSION_COOKIE))) ?? (await principalFromBearerKey(ctx, bearer));
     if (principal) {
       c.set("principal", principal);
       return next();

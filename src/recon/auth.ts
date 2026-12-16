@@ -4,6 +4,8 @@ import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import type { Ctx } from "../context.js";
 import { apiError } from "../auth.js";
 import { nowIso } from "../db.js";
+import { dbx } from "../store/repos/dbx.js";
+import { countRecentTokens, insertLoginToken, insertSession, markTokenUsed, loginTokenByHash, revokeSession, upsertUserOnLogin } from "../store/repos/auth.js";
 import { SESSION_COOKIE, requirePrincipal, sha256hex, type PrincipalVars } from "./principal.js";
 
 export const TOKEN_TTL_S = 15 * 60; // magic links expire after 15 minutes
@@ -51,12 +53,15 @@ export function reconAuthRoutes(ctx: Ctx): Hono<PrincipalVars> {
     let dev_link: string | undefined;
     if (allowed.has(email)) {
       const hourAgo = new Date(Date.now() - 3600_000).toISOString();
-      const { n } = ctx.db.prepare("SELECT COUNT(*) AS n FROM login_tokens WHERE email = ? AND created_at > ?").get(email, hourAgo) as { n: number };
+      const n = await countRecentTokens(dbx(ctx), email, hourAgo);
       if (n < TOKENS_PER_EMAIL_PER_HOUR) {
         const token = randomBytes(32).toString("base64url");
-        ctx.db
-          .prepare("INSERT INTO login_tokens (token_hash, email, expires_at, created_at) VALUES (?, ?, ?, ?)")
-          .run(sha256hex(token), email, new Date(Date.now() + TOKEN_TTL_S * 1000).toISOString(), nowIso());
+        await insertLoginToken(dbx(ctx), {
+          token_hash: sha256hex(token),
+          email,
+          expires_at: new Date(Date.now() + TOKEN_TTL_S * 1000).toISOString(),
+          created_at: nowIso(),
+        });
         const url = `${ctx.cfg.recon.public_url}/auth/callback?token=${token}`;
         if (ctx.cfg.recon.magic_link.provider === "log") ctx.log("magic link", { email, url });
         // Loopback convenience for curl tests: never via the public tunnel.
@@ -73,46 +78,38 @@ export function reconAuthRoutes(ctx: Ctx): Hono<PrincipalVars> {
     return c.json(dev_link ? { ok: true, dev_link } : { ok: true }, 202);
   });
 
-  app.get("/auth/callback", (c) => {
+  app.get("/auth/callback", async (c) => {
     const token = c.req.query("token") ?? "";
     const now = nowIso();
-    const row = token
-      ? (ctx.db.prepare("SELECT token_hash, email, expires_at, used_at FROM login_tokens WHERE token_hash = ?").get(sha256hex(token)) as
-          | { token_hash: string; email: string; expires_at: string; used_at: string | null }
-          | undefined)
-      : undefined;
+    const row = token ? await loginTokenByHash(dbx(ctx), sha256hex(token)) : undefined;
     if (!row) return apiError(400, "unknown_token", "Login link is invalid");
     if (row.used_at) return apiError(400, "token_used", "Login link was already used");
     if (row.expires_at <= now) return apiError(400, "token_expired", "Login link has expired");
     // Single-use: flip used_at first; a concurrent double-GET loses here.
-    if (ctx.db.prepare("UPDATE login_tokens SET used_at = ? WHERE token_hash = ? AND used_at IS NULL").run(now, row.token_hash).changes === 0) {
+    if (!(await markTokenUsed(dbx(ctx), row.token_hash, now))) {
       return apiError(400, "token_used", "Login link was already used");
     }
 
     // Upsert the user; is_admin follows recon.admins on every login.
     const email = row.email.toLowerCase();
-    const isAdmin = ctx.cfg.recon.admins.map((e) => e.toLowerCase()).includes(email) ? 1 : 0;
-    let userId: string;
-    const existing = ctx.db.prepare("SELECT id FROM users WHERE email = ?").get(email) as { id: string } | undefined;
-    if (existing) {
-      ctx.db.prepare("UPDATE users SET is_admin = ?, last_login_at = ? WHERE id = ?").run(isAdmin, now, existing.id);
-      userId = existing.id;
-    } else {
-      userId = `usr_${randomBytes(8).toString("hex")}`;
-      ctx.db.prepare("INSERT INTO users (id, email, is_admin, created_at, last_login_at) VALUES (?, ?, ?, ?, ?)").run(userId, email, isAdmin, now, now);
-    }
+    const isAdmin = ctx.cfg.recon.admins.map((e) => e.toLowerCase()).includes(email);
+    const userId = await upsertUserOnLogin(dbx(ctx), `usr_${randomBytes(8).toString("hex")}`, email, isAdmin, now);
 
     const sid = randomBytes(32).toString("base64url");
-    ctx.db
-      .prepare("INSERT INTO sessions (id_hash, user_id, expires_at, created_at, user_agent) VALUES (?, ?, ?, ?, ?)")
-      .run(sha256hex(sid), userId, new Date(Date.now() + SESSION_TTL_S * 1000).toISOString(), now, c.req.header("user-agent") ?? null);
+    await insertSession(dbx(ctx), {
+      id_hash: sha256hex(sid),
+      user_id: userId,
+      expires_at: new Date(Date.now() + SESSION_TTL_S * 1000).toISOString(),
+      created_at: now,
+      user_agent: c.req.header("user-agent") ?? null,
+    });
     setCookie(c, SESSION_COOKIE, sid, { path: "/", httpOnly: true, sameSite: "Lax", secure: secureCookie, maxAge: SESSION_TTL_S });
     return c.redirect("/", 302);
   });
 
-  const logout = (c: Context): Response => {
+  const logout = async (c: Context): Promise<Response> => {
     const raw = getCookie(c, SESSION_COOKIE);
-    if (raw) ctx.db.prepare("UPDATE sessions SET revoked_at = ? WHERE id_hash = ? AND revoked_at IS NULL").run(nowIso(), sha256hex(raw));
+    if (raw) await revokeSession(dbx(ctx), sha256hex(raw), nowIso());
     deleteCookie(c, SESSION_COOKIE, { path: "/" });
     // Browser form navigation goes back to the login page; the API keeps its JSON shape.
     if ((c.req.header("accept") ?? "").includes("text/html")) return c.redirect("/login", 302);

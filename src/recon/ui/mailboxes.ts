@@ -145,9 +145,9 @@ export function mailboxesUiRoutes(ctx: Ctx): Hono {
   const app = new Hono();
   const domain = ctx.cfg.recon.domain;
 
-  const gate = (cookie: string | undefined): { principal: Principal; raw: string } | undefined => {
+  const gate = async (cookie: string | undefined): Promise<{ principal: Principal; raw: string } | undefined> => {
     if (!cookie) return undefined;
-    const p = principalFromCookie(ctx, cookie);
+    const p = await principalFromCookie(ctx, cookie);
     return p ? { principal: p, raw: cookie } : undefined;
   };
 
@@ -158,14 +158,14 @@ export function mailboxesUiRoutes(ctx: Ctx): Hono {
     return page("Mailboxes", "", main, { principal: g.principal, active: "mailboxes" });
   };
 
-  app.get("/mailboxes", (c) => {
-    const g = gate(getCookie(c, SESSION_COOKIE));
+  app.get("/mailboxes", async (c) => {
+    const g = await gate(getCookie(c, SESSION_COOKIE));
     if (!g) return c.redirect("/login", 302);
     return c.html(render(g));
   });
 
   app.post("/mailboxes", async (c) => {
-    const g = gate(getCookie(c, SESSION_COOKIE));
+    const g = await gate(getCookie(c, SESSION_COOKIE));
     if (!g) return c.redirect("/login", 302);
     const body = await c.req.parseBody();
     if (!csrfOk(ctx, g.raw, body["csrf"])) return c.text("Forbidden: missing or invalid CSRF token", 403);
@@ -184,7 +184,7 @@ export function mailboxesUiRoutes(ctx: Ctx): Hono {
   });
 
   app.post("/mailboxes/:id/release", async (c) => {
-    const g = gate(getCookie(c, SESSION_COOKIE));
+    const g = await gate(getCookie(c, SESSION_COOKIE));
     if (!g) return c.redirect("/login", 302);
     const body = await c.req.parseBody();
     if (!csrfOk(ctx, g.raw, body["csrf"])) return c.text("Forbidden: missing or invalid CSRF token", 403);
