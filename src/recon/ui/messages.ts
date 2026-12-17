@@ -12,6 +12,8 @@ import { mailboxIdsFor, mailboxVisible, messageVisible, scopeSql } from "../scop
 import { SESSION_COOKIE, principalFromCookie, type Principal } from "../principal.js";
 import { emptyState, fmtFull, fmtSize, fmtWhen, icon, messageList, parseFrom, statusBadge } from "./layout.js";
 import { esc, page } from "./ui.js";
+import { proposalMessageBox } from "./proposals.js";
+import { csrfFor } from "./workflows.js";
 
 /**
  * Mailbox + message views (T11 + feat/recon-ui polish):
@@ -145,7 +147,7 @@ function attachmentsHtml(m: MessageRow, atts: AttRow[]): string {
     .join("\n")}</div>`;
 }
 
-async function messageMain(ctx: Ctx, p: Principal, m: MessageRow): Promise<string> {
+async function messageMain(ctx: Ctx, p: Principal, m: MessageRow, proposalBox = ""): Promise<string> {
   const atts = (await messagesRepo.attachmentsForMessage(dbx(ctx), m.id)) as unknown as AttRow[];
   const runs = await ruleRunsFor(ctx, m.id);
   let backId: string | undefined;
@@ -184,6 +186,7 @@ ${tCount > 1 ? `<a class="btn sm" href="/messages/${esc(m.id)}/thread">${icon("t
 </div>
 ${bodyHtml(m)}
 </div>
+${proposalBox}
 ${attachmentsHtml(m, atts)}
 <h2>Rule runs</h2>
 <div class="tablewrap"><table class="list stack"><tr class="head"><th>Workflow</th><th>Action</th><th>Status</th><th>Attempts</th><th>Error</th><th>When</th></tr>
@@ -231,7 +234,13 @@ export function messagesUiRoutes(ctx: Ctx): Hono {
     if (!g) return c.redirect("/login", 302);
     const m = await visibleMessage(g.principal, c.req.param("id"));
     if (!m) return c.text("Message not found", 404);
-    return c.html(page(m.subject || "Message", "", await messageMain(ctx, g.principal, m), { principal: g.principal }));
+    const box = await proposalMessageBox(ctx, g.principal, m.id, String(m.processing_status), csrfFor(ctx, g.raw));
+    const flash = c.req.query("err")
+      ? `<div class="pill error" style="margin:.4rem 0">${esc(c.req.query("err")!)}</div>`
+      : c.req.query("msg")
+        ? `<div class="pill ok" style="margin:.4rem 0">${esc(c.req.query("msg")!)}</div>`
+        : "";
+    return c.html(page(m.subject || "Message", "", flash + (await messageMain(ctx, g.principal, m, box)), { principal: g.principal }));
   });
 
   // GET /messages/:id/raw — original source as escaped text (download via the scoped API).

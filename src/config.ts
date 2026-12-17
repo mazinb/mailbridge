@@ -124,6 +124,18 @@ export const ConfigSchema = z.object({
         delete_after_process: true,
       },
     }),
+  /** Local LLM brain (OpenAI-compatible, P3.5 rule suggestions). */
+  brain: z
+    .object({
+      base_url: z.string().default("http://172.17.0.1:8888/v1"),
+      model: z.string().default("GLM-5.3-Flash-EXL3"),
+      /** Env var holding an optional bearer key for the brain. */
+      api_key_env: z.string().optional(),
+      timeout_ms: z.number().int().positive().max(120000).default(30000),
+      temperature: z.number().min(0).max(2).default(0.2),
+      max_tokens: z.number().int().positive().default(800),
+    })
+    .default({ base_url: "http://172.17.0.1:8888/v1", model: "GLM-5.3-Flash-EXL3", timeout_ms: 30000, temperature: 0.2, max_tokens: 800 }),
   api_keys: z.array(ApiKey).default([]),
   /** Signed raw-MIME ingestion (`POST /ingest/raw`); the secret is shared with the signing worker. */
   ingest: z

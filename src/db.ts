@@ -113,11 +113,28 @@ CREATE TABLE IF NOT EXISTS audit_log (
   id INTEGER PRIMARY KEY AUTOINCREMENT, org_id TEXT, ts TEXT NOT NULL,
   actor_type TEXT NOT NULL CHECK (actor_type IN ('user','hermes','system')),
   actor_id TEXT NOT NULL,
-  action TEXT NOT NULL CHECK (action IN ('rule.create','rule.update','rule.enable','rule.disable','rule.delete')),
+  action TEXT NOT NULL CHECK (action IN ('rule.create','rule.update','rule.enable','rule.disable','rule.delete','proposal.create','proposal.revise','proposal.reject')),
   target_type TEXT NOT NULL, target_id TEXT NOT NULL, diff_json TEXT,
   source TEXT CHECK (source IN ('form','api','toggle','canvas','ai_proposal','system')));
 CREATE INDEX IF NOT EXISTS audit_log_org_id_idx ON audit_log(org_id);
 CREATE INDEX IF NOT EXISTS audit_log_target_idx ON audit_log(target_type, target_id);
+`;
+
+/** P3.5: AI rule proposals (mirror of migrations/pg/0006_rule_proposals.sql). */
+const RULE_PROPOSALS_SCHEMA = `
+CREATE TABLE IF NOT EXISTS rule_proposals (
+  id TEXT PRIMARY KEY, org_id TEXT, rule_id TEXT, base_version INTEGER,
+  source_email_id TEXT NOT NULL, instruction TEXT,
+  input_kind TEXT NOT NULL DEFAULT 'suggest' CHECK (input_kind IN ('suggest','text','comment','voice')),
+  proposed_rule_json TEXT NOT NULL, diff_json TEXT, validation_json TEXT, dry_run_json TEXT,
+  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','rejected','superseded','failed','stale')),
+  proposed_by_actor_type TEXT NOT NULL CHECK (proposed_by_actor_type IN ('user','hermes','system')),
+  proposed_by_actor_id TEXT NOT NULL,
+  decided_by_user_id TEXT, decision_note TEXT,
+  created_at TEXT NOT NULL, decided_at TEXT);
+CREATE INDEX IF NOT EXISTS rule_proposals_org_idx ON rule_proposals(org_id);
+CREATE INDEX IF NOT EXISTS rule_proposals_email_idx ON rule_proposals(source_email_id);
+CREATE INDEX IF NOT EXISTS rule_proposals_rule_idx ON rule_proposals(rule_id);
 `;
 
 /** Columns added after the initial schema. ALTERs are guarded so migrate() is idempotent. */
@@ -155,12 +172,14 @@ export function migrate(db: Db): void {
   db.exec(RECON_SCHEMA);
   db.exec(WEBHOOKS_SCHEMA);
   db.exec(WORKFLOW_P1_SCHEMA);
+  db.exec(RULE_PROPOSALS_SCHEMA);
   const cols = new Set((db.prepare("PRAGMA table_info(inbound)").all() as { name: string }[]).map((c) => c.name));
   for (const [name, type] of INBOUND_EXTRA_COLUMNS) {
     if (!cols.has(name)) db.exec(`ALTER TABLE inbound ADD COLUMN ${name} ${type}`);
   }
   migrateWorkflowP1Columns(db);
   migrateRuleSourceCanvas(db);
+  migrateProposalAuditActions(db);
   const ftsMissing = !db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbound_fts'").get();
   db.exec(FTS_SCHEMA);
   if (ftsMissing) db.exec("INSERT INTO inbound_fts(inbound_fts) VALUES('rebuild')");
@@ -259,6 +278,26 @@ ALTER TABLE ${table}_p3 RENAME TO ${table};`);
   source TEXT CHECK (source IN ('form','api','toggle','canvas','ai_proposal','system'))`,
     ["audit_log_org_id_idx ON audit_log(org_id)", "audit_log_target_idx ON audit_log(target_type, target_id)"],
   );
+}
+
+/**
+ * P3.5: widen the audit_log `action` CHECK to the proposal lifecycle actions
+ * (sqlite cannot ALTER a CHECK; same guarded rebuild as migrateRuleSourceCanvas).
+ */
+function migrateProposalAuditActions(db: Db): void {
+  const row = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='audit_log'").get() as { sql: string } | undefined;
+  if (!row || row.sql.includes("'proposal.reject'")) return;
+  db.exec(`CREATE TABLE audit_log_p35 (id INTEGER PRIMARY KEY AUTOINCREMENT,
+  org_id TEXT, ts TEXT NOT NULL, actor_type TEXT NOT NULL CHECK (actor_type IN ('user','hermes','system')), actor_id TEXT NOT NULL,
+  action TEXT NOT NULL CHECK (action IN ('rule.create','rule.update','rule.enable','rule.disable','rule.delete','proposal.create','proposal.revise','proposal.reject')),
+  target_type TEXT NOT NULL, target_id TEXT NOT NULL, diff_json TEXT,
+  source TEXT CHECK (source IN ('form','api','toggle','canvas','ai_proposal','system')));
+INSERT INTO audit_log_p35 (org_id, ts, actor_type, actor_id, action, target_type, target_id, diff_json, source)
+  SELECT org_id, ts, actor_type, actor_id, action, target_type, target_id, diff_json, source FROM audit_log;
+DROP TABLE audit_log;
+ALTER TABLE audit_log_p35 RENAME TO audit_log;`);
+  db.exec("CREATE INDEX IF NOT EXISTS audit_log_org_id_idx ON audit_log(org_id)");
+  db.exec("CREATE INDEX IF NOT EXISTS audit_log_target_idx ON audit_log(target_type, target_id)");
 }
 
 export function openDb(path: string): Db {

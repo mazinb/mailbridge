@@ -14,6 +14,15 @@ inbound:
   store: local
   local_dir: ./data/objects
 
+# Local LLM brain (P3.5 rule suggestions). 172.17.0.1 = host loopback from inside
+# the compose network; override with MAILBRIDGE_BRAIN_URL / MAILBRIDGE_BRAIN_MODEL.
+brain:
+  base_url: http://172.17.0.1:8888/v1
+  model: GLM-5.3-Flash-EXL3
+  timeout_ms: 30000
+  temperature: 0.2
+  max_tokens: 800
+
 api_keys:
   - { name: dev-admin, key_env: MAILBRIDGE_KEY_DEV, scopes: [admin] }
 

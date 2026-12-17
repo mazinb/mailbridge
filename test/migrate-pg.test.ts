@@ -33,6 +33,7 @@ const EXPECTED_TABLES = [
   "org_members",
   "rule_revisions",
   "audit_log",
+  "rule_proposals",
   "schema_migrations",
 ];
 

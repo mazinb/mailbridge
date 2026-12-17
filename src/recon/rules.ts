@@ -156,7 +156,7 @@ export async function getRule(ctx: Ctx, p: Principal, id: string): Promise<Rule 
   return (await ruleVisible(ctx, rule, p)) ? rule : undefined;
 }
 
-export async function createRule(ctx: Ctx, p: Principal, body: Record<string, unknown>): Promise<Rule> {
+export async function createRule(ctx: Ctx, p: Principal, body: Record<string, unknown>, opts?: { proposalId?: string }): Promise<Rule> {
   await ensureRulesSchema(ctx);
   if (p.kind !== "user" || !p.userId) throw new RuleError(403, "user_required", "rules belong to a user; sign in as a user");
   const v = await validateRuleInput(ctx, p.userId, body);
@@ -178,7 +178,7 @@ export async function createRule(ctx: Ctx, p: Principal, body: Record<string, un
     updated_at: now,
   });
   const rule = (await getRule(ctx, p, id))!;
-  await recordRevision(ctx, p, rule, "rule.create", sourceFor(body, "api"), null);
+  await recordRevision(ctx, p, rule, "rule.create", sourceFor(body, "api"), null, opts?.proposalId);
   return rule;
 }
 
@@ -191,7 +191,7 @@ export async function getRuleIncludingDeleted(ctx: Ctx, p: Principal, id: string
   return (await ruleVisible(ctx, rule, p)) ? rule : undefined;
 }
 
-export async function updateRule(ctx: Ctx, p: Principal, id: string, body: Record<string, unknown>): Promise<Rule | undefined> {
+export async function updateRule(ctx: Ctx, p: Principal, id: string, body: Record<string, unknown>, opts?: { proposalId?: string }): Promise<Rule | undefined> {
   const cur = await getRule(ctx, p, id);
   if (!cur) return undefined;
   const baseVersion = body.base_version;
@@ -220,7 +220,7 @@ export async function updateRule(ctx: Ctx, p: Principal, id: string, body: Recor
     v.match === undefined &&
     v.actions === undefined;
   const action: RuleAuditAction = onlyToggle ? (updated.enabled ? "rule.enable" : "rule.disable") : "rule.update";
-  await recordRevision(ctx, p, updated, action, sourceFor(body, "api"), diffFields(cur as unknown as Record<string, unknown>, updated as unknown as Record<string, unknown>));
+  await recordRevision(ctx, p, updated, action, sourceFor(body, "api"), diffFields(cur as unknown as Record<string, unknown>, updated as unknown as Record<string, unknown>), opts?.proposalId);
   return updated;
 }
 
@@ -242,6 +242,7 @@ async function recordRevision(
   action: RuleAuditAction,
   source: RuleAuditSource,
   diff: Record<string, { before: unknown; after: unknown }> | null,
+  proposalId?: string,
 ): Promise<void> {
   const now = new Date().toISOString();
   const actor = actorOf(p);
@@ -255,6 +256,7 @@ async function recordRevision(
     actor_type: actor.actor_type,
     actor_id: actor.actor_id,
     source,
+    proposal_id: proposalId ?? null,
     ts: now,
   });
   await insertAuditLog(dbx(ctx), {

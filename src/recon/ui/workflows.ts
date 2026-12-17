@@ -259,6 +259,15 @@ function dgNode(kind: string, title: string, sub: string, status?: { status: str
 const dgChain = (nodes: string[], compact?: boolean): string =>
   '<div class="dg' + (compact ? " dg-sm" : "") + '">' + nodes.join('<div class="dg-link" aria-hidden="true"></div>') + "</div>";
 
+/** P3.5: read-only diagram for a PROPOSED rule — same P2 node shapes, never the live editor. */
+export function ruleDiagramHtml(rule: Rule, triggerSub: string, compact?: boolean): string {
+  return dgChain(diagramNodes(rule, triggerSub), compact);
+}
+
+export { csrfFor, csrfOk };
+/** exposed for the proposals page so diagram/pill styling stays in one place */
+export const WORKFLOW_STYLE = STYLE;
+
 function diagramNodes(rule: Rule, triggerSub: string, runs?: Map<string, { status: string }>): string[] {
   const nodes = [dgNode("trigger", "email.received", triggerSub), dgNode("conditions", describeMatch(rule), "all must match")];
   rule.actions.forEach((a, i) => {

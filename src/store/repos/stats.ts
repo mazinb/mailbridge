@@ -25,6 +25,8 @@ export interface StatsFilter {
   scope?: ScopeFragment;
   mailboxId?: string;
   since?: string;
+  /** P3.5 'To review' filter: limit to these processing_status values. */
+  processingStatuses?: string[];
 }
 
 /** Shared WHERE bits for the single-table (no join) aggregates; params append in field order. */
@@ -46,6 +48,12 @@ function countBits(f: StatsFilter): { wheres: string[]; params: unknown[] } {
   if (f.since) {
     wheres.push(`m.received_at >= $${n}`);
     params.push(f.since);
+    n++;
+  }
+  if (f.processingStatuses?.length) {
+    const marks = f.processingStatuses.map(() => `$${n++}`);
+    wheres.push(`m.processing_status IN (${marks.join(",")})`);
+    params.push(...f.processingStatuses);
   }
   return { wheres, params };
 }

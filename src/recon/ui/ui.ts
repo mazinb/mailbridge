@@ -97,14 +97,18 @@ interface SwitchMailbox {
   owner?: string | null;
 }
 
+/** Review rows are the same shape as the recent list (P3.5 review filter). */
+type ReviewableRow = RecentRow;
+
 function dashboardMain(
   p: Principal,
   counts: Counts,
-  recent: RecentRow[],
+  recent: ReviewableRow[],
   mailboxes: SwitchMailbox[],
   activeMailbox: string | null,
   unclaimed: number | null,
   ownMailboxCount: number,
+  reviewFilter: boolean,
 ): string {
   const admin = isAdminP(p);
   const focusQs = activeMailbox ? "?mailbox=" + encodeURIComponent(activeMailbox) : "";
@@ -144,11 +148,22 @@ function dashboardMain(
       : '<a href="/?mailbox=' + UNCLAIMED + '"><strong>' + unclaimed + "</strong> unclaimed</a>") +
     "</div>";
 
-  const heading = activeMailbox === UNCLAIMED ? "Unclaimed mail" : "Recent mail";
+  const heading = activeMailbox === UNCLAIMED ? "Unclaimed mail" : reviewFilter ? "To review" : "Recent mail";
+  // P3.5 'To review' toggle: unprocessed / error / pending only.
+  const reviewQs = (() => {
+    const params = new URLSearchParams();
+    if (activeMailbox) params.set("mailbox", activeMailbox);
+    if (!reviewFilter) params.set("review", "1");
+    const qs = params.toString();
+    return "/?" + qs;
+  })();
+  const reviewToggle = activeMailbox === UNCLAIMED ? "" : `<a class="btn sm${reviewFilter ? " primary" : ""}" href="${reviewQs}" aria-pressed="${reviewFilter}">To review</a>`;
   const empty =
     activeMailbox === UNCLAIMED
       ? emptyState("No unclaimed mail.")
-      : emptyState("No mail here yet.", ownMailboxCount === 0 && !admin ? '<a class="btn" href="/mailboxes">Claim an address</a>' : "");
+      : reviewFilter
+        ? emptyState("Nothing waiting for review — no unprocessed, error or pending mail.")
+        : emptyState("No mail here yet.", ownMailboxCount === 0 && !admin ? '<a class="btn" href="/mailboxes">Claim an address</a>' : "");
 
   return `<main id="main">
 <div class="page-head"><div><h1>Dashboard</h1><p class="sub">${
@@ -166,6 +181,7 @@ ${tile("unprocessed", "Unprocessed", counts.unprocessed, "un", "No rule matched"
 </div>
 ${substats}
 <div class="toolbar"><h2>${heading}</h2>
+${reviewToggle}
 <form method="get" action="/"><label class="muted small" for="mbx-switch" style="display:inline;font-weight:400">Mailbox</label> <select id="mbx-switch" name="mailbox" aria-label="Mailbox" hx-get="/" hx-trigger="change" hx-target="#main" hx-swap="outerHTML" hx-select="#main" hx-push-url="true">${options}</select>
 <noscript><button class="btn">Filter</button></noscript></form></div>
 ${messageList(rows, empty)}
@@ -201,9 +217,12 @@ export function reconUiRoutes(ctx: Ctx): Hono {
     }
 
     const db = dbx(ctx);
+    const reviewFilter = c.req.query("review") === "1";
     const filter = {
       scope: activeMailbox === UNCLAIMED ? scopeSql(p, "m", UNCLAIMED) : scopeSql(p, "m"),
       mailboxId: activeMailbox && activeMailbox !== UNCLAIMED ? activeMailbox : undefined,
+      // P3.5 'To review': only mail a human should look at
+      processingStatuses: reviewFilter ? ["unprocessed", "error", "pending"] : undefined,
     };
 
     const counts = emptyCounts();
@@ -212,7 +231,7 @@ export function reconUiRoutes(ctx: Ctx): Hono {
       if (key) counts[key] = r.n;
     }
 
-    const recent = (await statsRepo.dashboardRecent(db, filter, 10)) as unknown as RecentRow[];
+    const recent = (await statsRepo.dashboardRecent(db, filter, reviewFilter ? 50 : 10)) as unknown as RecentRow[];
 
     const mailboxes = (await mailboxesRepo.switcherList(db, admin, p.userId ?? "")) as unknown as SwitchMailbox[];
 
@@ -223,7 +242,7 @@ export function reconUiRoutes(ctx: Ctx): Hono {
       unclaimed = await statsRepo.unclaimedCount(db, scopeSql(p, "m", UNCLAIMED));
     }
 
-    const main = dashboardMain(p, counts, recent, mailboxes, activeMailbox, unclaimed, ownMailboxCount);
+    const main = dashboardMain(p, counts, recent, mailboxes, activeMailbox, unclaimed, ownMailboxCount, reviewFilter);
     // htmx mailbox switcher: swap just the main region, keep the shell.
     if (c.req.header("hx-request") === "true") return c.html(main);
     return c.html(page("Dashboard", "", main, { principal: p, active: "dashboard" }));

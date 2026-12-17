@@ -25,7 +25,15 @@ function jsonVal(v: unknown): unknown {
 }
 
 export type RuleActorType = "user" | "hermes" | "system";
-export type RuleAuditAction = "rule.create" | "rule.update" | "rule.enable" | "rule.disable" | "rule.delete";
+export type RuleAuditAction =
+  | "rule.create"
+  | "rule.update"
+  | "rule.enable"
+  | "rule.disable"
+  | "rule.delete"
+  | "proposal.create"
+  | "proposal.revise"
+  | "proposal.reject";
 export type RuleAuditSource = "form" | "api" | "toggle" | "canvas" | "ai_proposal" | "system";
 
 export interface NewRuleRevision {
