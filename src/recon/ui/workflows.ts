@@ -38,22 +38,24 @@ const STYLE = "<style>.wf-grid{display:grid;gap:1rem}.card{background:#fff;borde
 // edit chrome exist only at >900px; below that the P2 read-only view stands alone.
 const STYLE2 = `<style>
 .wf-canvas-wrap{display:none}
-.wf-viewtabs{display:none}
 .wf-editform-flag{display:none}
+[hidden]{display:none!important}
 @media (min-width:901px){
   .wf-canvas-wrap{display:block}
+  .wf-diagram-card{display:none}
   .wf-canvas-grid{display:grid;grid-template-columns:minmax(0,1.6fr) minmax(16rem,22rem);gap:1rem;align-items:start}
-  #wf-canvas{height:420px;border:1px solid var(--line);border-radius:10px;background:
-    radial-gradient(circle,#dfe3ea 1px,transparent 1px) 0 0/16px 16px;overflow:hidden}
+  #wf-canvas{height:460px;border:1px solid var(--line);border-radius:10px;background:
+    radial-gradient(circle,#dfe3ea 1px,transparent 1px) 0 0/16px 16px;overflow:auto}
+  #wf-canvas .parent-node .drawflow-node{background:transparent;border:0;padding:0;min-height:0;width:auto;border-radius:0;color:inherit}
+  #wf-canvas .drawflow-node.selected{background:transparent}
+  #wf-canvas .wf-node{background:#fff;border:1px solid var(--line);border-radius:10px;padding:.45rem .65rem;font-size:.82rem;width:max-content;max-width:26rem;overflow:hidden}
+  #wf-canvas .wf-node.sel{outline:2px solid #2563eb}
+  #wf-canvas .wf-node button{font:inherit;font-size:.72rem;padding:.05rem .35rem;margin-left:.25rem;border:1px solid var(--line);background:#fff;border-radius:6px;cursor:pointer}
+  #wf-canvas .input,#wf-canvas .output{width:9px;height:9px;min-width:9px;min-height:9px;border:1px solid var(--line);background:#fff;margin:0}
   .wf-side .fld{margin:.35rem 0}
   .wf-side .row{justify-content:flex-start;gap:.35rem}
   .wf-side h3{margin:.1rem 0 .5rem;font-size:.9rem}
-  .wf-node{background:#fff;border:1px solid var(--line);border-radius:10px;padding:.4rem .6rem;font-size:.82rem;min-width:11rem}
-  .wf-node .dg-kind{font-size:.62rem}
-  .wf-node.sel{outline:2px solid #2563eb}
-  .wf-node button{font:inherit;font-size:.72rem;padding:.05rem .35rem;margin-left:.25rem;border:1px solid var(--line);background:#fff;border-radius:6px;cursor:pointer}
   .wf-canvas-actions{margin-top:.5rem}
-  .wf-viewtabs{display:flex}
 }
 @media (max-width:900px){
   .desk-only{display:none!important}
@@ -67,19 +69,21 @@ const STYLE2 = `<style>
 // ---------- Visual editor (P3): Drawflow canvas, desktop (>900px) only ----------
 // The canvas state IS the rule JSON (match/actions shape unchanged); the side panel
 // edits it node by node. Save/dry-run are fetches; no schema, no second mutation path.
-const CANVAS_TABS = '<div class="wf-viewtabs row" style="margin:.2rem 0 .6rem"><button type="button" id="wf-tab-canvas" class="btn sm primary">Canvas editor</button><button type="button" id="wf-tab-form" class="btn sm">Simple form</button></div>';
-
 const canvasCard = (dataJson: string): string =>
   '<section class="card wf-canvas-wrap" id="wf-canvas-card" aria-label="Visual editor">' +
   '<div class="row" style="justify-content:space-between"><h2>Visual editor</h2>' +
-  '<div class="row"><button type="button" class="btn sm" id="wf-canvas-dry">Dry run</button>' +
-  '<button type="button" class="btn sm primary" id="wf-canvas-save">Save canvas</button></div></div>' +
-  '<p class="muted" style="font-size:.84rem">Click a node to edit it in the panel. Nothing is saved until \u201cSave canvas\u201d.</p>' +
+  '<div class="row" id="wf-canvas-btns">' +
+  '<button type="button" class="btn sm primary" id="wf-canvas-edit">Edit</button>' +
+  '<button type="button" class="btn sm" id="wf-canvas-done" hidden>Done</button>' +
+  '<button type="button" class="btn sm" id="wf-form-link" hidden>Edit as form</button>' +
+  '<button type="button" class="btn sm" id="wf-canvas-dry" hidden>Dry run</button>' +
+  '<button type="button" class="btn sm primary" id="wf-canvas-save" hidden>Save canvas</button></div></div>' +
+  '<p class="muted" id="wf-canvas-hint" style="font-size:.84rem"></p>' +
   '<div id="wf-canvas-msg" class="pill" hidden></div>' +
   '<div class="wf-canvas-grid"><div><div id="wf-canvas"></div>' +
-  '<div class="row wf-canvas-actions"><button type="button" class="btn sm" id="wf-add-action">Add action</button><span class="muted" id="wf-act-count" style="font-size:.8rem"></span></div>' +
+  '<div class="row wf-canvas-actions" id="wf-add-row"><button type="button" class="btn sm" id="wf-add-action">Add action</button><span class="muted" id="wf-act-count" style="font-size:.8rem"></span></div>' +
   '<div class="wf-dry-results" id="wf-dry-out"></div></div>' +
-  '<div class="wf-side" id="wf-side"><div id="wf-side-body"></div></div></div></div>' +
+  '<div class="wf-side" id="wf-side"><div id="wf-side-body"></div></div></div></section>' +
   '<script type="application/json" id="wf-canvas-data">' + dataJson.replace(/</g, "\\u003c") + "</script>";
 
 const CANVAS_JS = `<script>
@@ -88,7 +92,7 @@ function $(id){return document.getElementById(id)}
 var dataEl=$("wf-canvas-data");if(!dataEl)return;
 var D=JSON.parse(dataEl.textContent||"{}");
 if(!window.matchMedia||!window.matchMedia("(min-width:901px)").matches)return; // mobile: no editor, nothing loads
-var S={id:D.id||null,base:(D.base_version===null||D.base_version===undefined)?null:D.base_version,csrf:D.csrf||"",rule:D.rule,mb:D.mailboxes||[],secs:D.secrets||[],sel:-1,df:null};
+var S={id:D.id||null,base:(D.base_version===null||D.base_version===undefined)?null:D.base_version,csrf:D.csrf||"",rule:D.rule,orig:JSON.parse(JSON.stringify(D.rule)),mb:D.mailboxes||[],secs:D.secrets||[],sel:-1,df:null,edit:!D.id,form:false,dirty:false};
 var AL={pdf_unlock:"Unlock PDF with stored password",parse:"Parse attachment (stub)",webhook:"Send to webhook",forward:"Forward to address",label:"Add label"};
 function esc(s){return String(s===null||s===undefined?"":s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;")}
 function cur(){return S.sel>1?S.rule.actions[S.sel-2]:null}
@@ -97,14 +101,14 @@ function secName(id){for(var i=0;i<S.secs.length;i++)if(S.secs[i].id===id)return
 function mbAddr(id){for(var i=0;i<S.mb.length;i++)if(S.mb[i].id===id)return S.mb[i].address;return ""}
 function matchSub(){var m=S.rule.match||{},p=[];if(m.from)p.push("from "+m.from);if(m.subject_contains)p.push("subject \\u201c"+m.subject_contains+"\\u201d");if(m.has_attachment)p.push("has attachment");if(m.has_pdf)p.push("has PDF");return p.length?p.join(", "):"any email"}
 function actSub(a){if(!a)return"";if(a.type==="webhook")return a.url||"";if(a.type==="forward")return"to "+(a.to||"");if(a.type==="label")return"\\u201c"+(a.tag||"")+"\\u201d";if(a.type==="pdf_unlock")return"with \\u201c"+secName(a.secret_id)+"\\u201d";return""}
-function nodeHtml(kind,title,sub,i){var btns=i>2?'<span style="float:right"><button type="button" data-act="up" data-i="'+i+'" title="Move up">&uarr;</button><button type="button" data-act="down" data-i="'+i+'" title="Move down">&darr;</button><button type="button" data-act="del" data-i="'+i+'" title="Remove">&times;</button></span>':"";return'<div class="wf-node" data-i="'+i+'"><div class="dg-kind">'+kind+'</div><div>'+esc(title)+(sub?'<div class="dg-sub">'+esc(sub)+'</div>':"")+btns+"</div></div>"}
+function nodeHtml(kind,title,sub,i){var btns=(S.edit&&i>2)?'<span style="float:right"><button type="button" data-act="up" data-i="'+i+'" title="Move up">&uarr;</button><button type="button" data-act="down" data-i="'+i+'" title="Move down">&darr;</button><button type="button" data-act="del" data-i="'+i+'" title="Remove">&times;</button></span>':"";return'<div class="wf-node" data-i="'+i+'"><div class="dg-kind">'+kind+'</div><div>'+esc(title)+(sub?'<div class="dg-sub">'+esc(sub)+'</div>':"")+btns+"</div></div>"}
 function nodes(){return document.querySelectorAll("#wf-canvas .wf-node")}
 function msg(text,err){var el=$("wf-canvas-msg");el.hidden=!text;if(text){el.textContent=text;el.className="pill"+(err?" error":" ok")}}
 function build(){
  if(S.df&&S.df.destroy)try{S.df.destroy()}catch(e){}
  var el=$("wf-canvas");el.innerHTML="";
- var df=new window.Drawflow(el);df.start();S.df=df;var ids=[],y=16,r=S.rule;
- function add(html,ins,outs){var id=df.addNode("wf",ins,outs,24,y,"",{},html);ids.push(id);y+=132;return id}
+ var df=new window.Drawflow(el);df.start();df.editor_mode=S.edit?"edit":"view";S.df=df;var ids=[],y=16,r=S.rule;
+ function add(html,ins,outs){var id=df.addNode("wf",ins,outs,24,y,"",{},html);ids.push(id);y+=104;return id}
  var n0=add(nodeHtml("trigger","email.received",r.mailbox_id?mbAddr(r.mailbox_id):"all my mailboxes",0),0,1);
  var n1=add(nodeHtml("conditions","Match",matchSub(),1),1,1);
  df.addConnection(n0,n1,"output_1","input_1");var prev=n1,len=(r.actions||[]).length;
@@ -115,8 +119,16 @@ function build(){
 }
 function fld(label,inner){return'<label class="fld">'+label+inner+"</label>"}
 function selOpts(list,val){return list.map(function(o){return'<option value="'+esc(o[0])+'"'+(String(val)===String(o[0])?" selected":"")+">"+esc(o[1])+"</option>"}).join("")}
+function panelView(i){
+ var r=S.rule,a;
+ if(i===0)return"<h3>Trigger</h3><p>email.received</p><div class=\\"dg-sub\\">"+(r.mailbox_id?esc(mbAddr(r.mailbox_id)):"all my mailboxes")+" \\u00b7 "+esc(r.name||"(unnamed)")+(r.enabled?"":" \\u00b7 disabled")+"</div>";
+ if(i===1)return"<h3>Conditions</h3><p>"+esc(matchSub())+'</p><div class="dg-sub">all must match</div>';
+ if(i>1&&(a=cur())){var t=a.type||"";return"<h3>Action "+(i-1)+"</h3><p>"+esc(AL[t]||t||"(none)")+"</p>"+(actSub(a)?'<div class="dg-sub">'+esc(actSub(a))+"</div>":"")}
+ return'<p class="muted">Select a node to see its details.</p>';
+}
 function panel(){
  var h="",i=S.sel,r=S.rule,a;
+ if(!S.edit){$("wf-side-body").innerHTML=panelView(i);return}
  if(i===0){h='<h3>Trigger</h3>'+fld("Mailbox",'<select id="w-mailbox">'+selOpts([["","All my mailboxes"]].concat(S.mb.map(function(m){return[m.id,m.address]})),r.mailbox_id||"")+"</select>")
   +fld("Name",'<input id="w-name" maxlength="80" value="'+esc(r.name)+"\\">")
   +fld("Priority",'<input id="w-prio" type="number" value="'+esc(r.priority===undefined?100:r.priority)+'" style="width:6rem">')
@@ -141,6 +153,7 @@ function selOptionsSecrets(a){return selOptions([["","Choose a stored password\\
 function selOptions(pairs,val){return pairs.map(function(p){return'<option value="'+esc(p[0])+'"'+(String(val)===String(p[0])?" selected":"")+">"+esc(p[1])+"</option>"}).join("")}
 function select(i){S.sel=i;var ns=nodes();for(var j=0;j<ns.length;j++)ns[j].classList.toggle("sel",j===i);panel()}
 function sync(t){
+ S.dirty=true;
  var v=t.type==="checkbox"?t.checked:t.value,r=S.rule;
  if(t.id==="w-mailbox")r.mailbox=t.value||null,r.mailbox_id=t.value||null;
  else if(t.id==="w-name")r.name=t.value;
@@ -164,7 +177,7 @@ function save(){
  fetch(url,{method:"POST",headers:{"content-type":"application/json","x-csrf-token":S.csrf},body:JSON.stringify(payload),credentials:"same-origin"})
  .then(function(res){return res.json().then(function(j){return{ok:res.ok,j:j}})})
  .then(function(x){if(!x.ok){var j=x.j||{};msg(j.statusCode===409||j.error==="version_conflict"?"Changed by someone else \\u2014 reload the page to get the latest version.":(j.message||j.error||"Could not save"),true);return}
-  S.base=x.j.version;if(!S.id)S.id=x.j.id;msg("Saved (v"+x.j.version+")",false);history.replaceState(null,"","/workflows/"+S.id)})
+  S.base=x.j.version;S.orig=JSON.parse(JSON.stringify(S.rule));S.dirty=false;if(!S.id)S.id=x.j.id;msg("Saved (v"+x.j.version+")",false);applyMode();history.replaceState(null,"","/workflows/"+S.id)})
  .catch(function(){msg("Could not save (network)",true)});
 }
 function dryrun(){
@@ -178,15 +191,32 @@ function dryrun(){
  .catch(function(){$("wf-dry-out").innerHTML='<p class="pill error">Dry run failed</p>'});
 }
 var card=$("wf-canvas-card"),form=$("wf-form");
-var tabs=$("wf-tab-canvas"),tabsF=$("wf-tab-form");
-function showCanvas(on){if($("wf-canvas-card"))$("wf-canvas-card").style.display=on?"":"none";if(form)form.style.display=on?"none":"";
- if(tabs)tabs.className="btn sm"+(on?" primary":"");if(tabsF)tabsF.className="btn sm"+(on?"":" primary");}
-if(tabs&&form){tabs.addEventListener("click",function(){showCanvas(true)});tabsF.addEventListener("click",function(){showCanvas(false)});showCanvas(true);}
+function applyMode(){
+ var e=S.edit;
+ $("wf-canvas-edit").hidden=e;
+ $("wf-canvas-done").hidden=!e||!S.id;
+ $("wf-form-link").hidden=!e;
+ $("wf-canvas-dry").hidden=!e;
+ $("wf-canvas-save").hidden=!e;
+ $("wf-add-row").style.display=e?"":"none";
+ $("wf-canvas-hint").textContent=e?"Click a node to edit it in the panel. Nothing is saved until \\u201cSave canvas\\u201d.":"Read-only view \\u2014 press Edit to change this workflow.";
+}
+function setEdit(on){
+ if(S.edit===on)return;
+ if(!on&&S.dirty&&!window.confirm("Discard unsaved changes?"))return;
+ if(!on){S.rule=JSON.parse(JSON.stringify(S.orig));S.sel=-1;S.dirty=false}
+ S.edit=on;build();panel();applyMode();
+}
+function showForm(on){
+ S.form=on;if(card)card.style.display=on?"none":"";
+ if(form)form.style.display=on?"":"none";
+ var b=$("wf-back-wrap");if(b)b.style.display=on?"":"none";
+}
 function initCanvas(){
  if(!card)return;
  card.addEventListener("click",function(e){
   var b=e.target.closest?e.target.closest("button[data-act]"):null;
-  if(b){e.preventDefault();var k=b.getAttribute("data-act"),i=parseInt(b.getAttribute("data-i"),10),A=S.rule.actions;
+  if(b){e.preventDefault();var k=b.getAttribute("data-act"),i=parseInt(b.getAttribute("data-i"),10),A=S.rule.actions;S.dirty=true;
    if(k==="up"&&i>2){var t=A[i-3];A[i-3]=A[i-2];A[i-2]=t;S.sel=i-1}
    else if(k==="down"&&i-2<A.length-1){var t2=A[i-1];A[i-1]=A[i-2];A[i-2]=t2;S.sel=i+1}
    else if(k==="del"){if(A.length<=1){msg("A workflow needs at least one action.",true);return}A.splice(i-2,1);S.sel=-1}
@@ -194,12 +224,16 @@ function initCanvas(){
   var n=e.target.closest?e.target.closest(".wf-node"):null;
   if(n){var ns=nodes();select(Array.prototype.indexOf.call(ns,n))}
  });
- card.addEventListener("input",function(e){sync(e.target)});
- card.addEventListener("change",function(e){sync(e.target);if(e.target.id!=="w-atype")build()});
+ card.addEventListener("input",function(e){if(S.edit)sync(e.target)});
+ card.addEventListener("change",function(e){if(!S.edit)return;sync(e.target);if(e.target.id!=="w-atype")build()});
  $("wf-canvas-save").addEventListener("click",save);
  $("wf-canvas-dry").addEventListener("click",dryrun);
- $("wf-add-action").addEventListener("click",function(){if(S.rule.actions.length>=10){msg("At most 10 actions.",true);return}S.rule.actions.push({type:""});S.sel=2+S.rule.actions.length-1;build();panel()});
- build();panel();
+ $("wf-add-action").addEventListener("click",function(){if(S.rule.actions.length>=10){msg("At most 10 actions.",true);return}S.rule.actions.push({type:""});S.dirty=true;S.sel=2+S.rule.actions.length-1;build();panel()});
+ $("wf-canvas-edit").addEventListener("click",function(){setEdit(true)});
+ $("wf-canvas-done").addEventListener("click",function(){setEdit(false)});
+ $("wf-form-link").addEventListener("click",function(){showForm(true)});
+ var back=$("wf-back-canvas");if(back)back.addEventListener("click",function(){showForm(false)});
+ build();panel();applyMode();showForm(false);
 }
 // Desktop only: load the vendored Drawflow asset lazily; mobile never loads it.
 if(window.Drawflow)initCanvas();
@@ -349,9 +383,10 @@ export function workflowUiRoutes(ctx: Ctx): Hono {
         '<input name="a' + i + '_tag" data-for="label" aria-label="Label" placeholder="label" value="' + esc(a?.tag ?? "") + '"' + show("label") + '></div></div>';
     }).join("");
     const action = r ? "/workflows/" + esc(r.id) : "/workflows";
-    const canvasHtml = CANVAS_TABS + canvasCard(canvasEditorData(r, mailboxPrefill, g.csrf, mbs, isAdmin(g.p), secrets.map((s) => ({ id: s.id, name: s.name }))));
-    return STYLE + STYLE2 + '<main class="wrap"><p><a href="/workflows">← Workflows</a></p><h1>' + (r ? "Edit workflow" : "New workflow") + "</h1>" +
+    const canvasHtml = canvasCard(canvasEditorData(r, mailboxPrefill, g.csrf, mbs, isAdmin(g.p), secrets.map((s) => ({ id: s.id, name: s.name }))));
+    return STYLE + STYLE2 + '<main class="wrap"><p><a href="/workflows">← Workflows</a></p><h1>' + (r ? "Workflow" : "New workflow") + "</h1>" +
       (error ? '<p class="pill error">' + esc(error) + "</p>" : "") + (header ?? "") + canvasHtml +
+      '<p id="wf-back-wrap" style="display:none;margin:.2rem 0"><button type="button" class="btn sm" id="wf-back-canvas">&larr; Back to canvas</button></p>' +
       '<form id="wf-form" method="post" action="' + action + '" class="wf-grid' + (r ? " wf-editform" : "") + '"><input type="hidden" name="csrf" value="' + esc(g.csrf) + '">' +
       '<section class="card"><h2>Trigger</h2><div class="row"><span class="pill">email.received</span><span>on</span><select name="mailbox_id" class="fld">' + mbOpts + "</select></div>" +
       '<div class="row"><label class="fld" style="flex:1">Name<input name="name" required maxlength="80" value="' + esc(r?.name ?? "") + '" placeholder="e.g. Bank statements"></label>' +
@@ -479,8 +514,8 @@ export function workflowUiRoutes(ctx: Ctx): Hono {
     const toggleBtn = '<form class="inline" method="post" action="/workflows/' + esc(r.id) + '/toggle"><input type="hidden" name="csrf" value="' + esc(g.csrf) + '"><button class="btn sm">' + (r.enabled ? "Turn off" : "Turn on") + "</button></form>";
     const header = '<div class="row" style="margin:.2rem 0 .8rem">' + (r.enabled ? '<span class="pill ok">on</span>' : '<span class="pill">off</span>') + toggleBtn +
       '<a class="btn sm" href="/workflows/' + esc(r.id) + '/history">History</a></div>' +
-      '<section class="card" style="margin-bottom:1rem"><h2>Diagram <span class="muted" style="font-weight:400">(read-only)</span></h2>' + dgChain(diagramNodes(r, trig, runs)) + "</section>";
-    return c.html(page("Edit workflow", "", await builder(g, r, null, undefined, header), { principal: g.p, active: "workflows" }));
+      '<section class="card wf-diagram-card" style="margin-bottom:1rem"><h2>Diagram <span class="muted" style="font-weight:400">(read-only)</span></h2>' + dgChain(diagramNodes(r, trig, runs)) + "</section>";
+    return c.html(page("Workflow", "", await builder(g, r, null, undefined, header), { principal: g.p, active: "workflows" }));
   });
 
   // ---------- One-tap enable/disable (P2): direct change through updateRule, so the
@@ -534,7 +569,7 @@ export function workflowUiRoutes(ctx: Ctx): Hono {
       return c.redirect("/workflows?msg=" + encodeURIComponent("Workflow saved"), 302);
     } catch (e) {
       const msg = e instanceof RuleError ? e.message : "Could not save";
-      return c.html(page("Edit workflow", "", await builder(g, r, null, msg), { principal: g.p, active: "workflows" }), 422);
+      return c.html(page("Workflow", "", await builder(g, r, null, msg), { principal: g.p, active: "workflows" }), 422);
     }
   });
   app.post("/workflows/:id/delete", async (c) => {

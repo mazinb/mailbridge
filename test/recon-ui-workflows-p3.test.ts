@@ -148,8 +148,17 @@ describe("P3 UI: canvas editor page (sqlite)", () => {
     const page = await (await app.request(`/workflows/${rule.id}`, { headers: authed(user) })).text();
     expect(page).toContain("wf-canvas-card");
     expect(page).toContain("wf-canvas-grid");
-    expect(page).toContain("wf-viewtabs"); // canvas <-> simple-form toggle (desktop only via CSS)
+    expect(page).toContain("wf-diagram-card"); // P3.7: read-only diagram card kept for mobile, hidden on desktop via CSS
+    expect(page).toMatch(/@media \(min-width:901px\)[\s\S]*?\.wf-diagram-card\{display:none\}/);
+    expect(page).toContain("dg-node"); // mobile still renders the read-only diagram chain
+    expect(page).toContain('id="wf-canvas-edit"'); // P3.7: canvas starts read-only, Edit unlocks
+    expect(page).toMatch(/id="wf-canvas-save" hidden/); // edit-only chrome hidden until Edit
+    expect(page).toMatch(/id="wf-canvas-dry" hidden/);
+    expect(page).toMatch(/id="wf-form-link" hidden/);
+    expect(page).toContain("wf-back-canvas"); // form fallback keeps a way back to the canvas
+    expect(page).not.toContain("wf-viewtabs"); // P3.7: Canvas editor/Simple form tabs removed
     expect(page).toContain("/ui/static/drawflow.min.js"); // loader target, injected only on desktop
+    expect(page).toMatch(/matchMedia\("\(\s*min-width:901px\s*\)"\)/); // mobile never builds the canvas
     expect(page).toContain('id="wf-form"'); // simple view kept as fallback
     expect(page).toContain("wf-editform"); // mobile hides the edit form via CSS
 
@@ -172,6 +181,7 @@ describe("P3 UI: canvas editor page (sqlite)", () => {
     const newPage = await (await app.request("/workflows/new", { headers: authed(user) })).text();
     expect(newPage).toContain("wf-canvas-card");
     expect(newPage).toMatch(/<form id="wf-form" method="post"[^>]*class="wf-grid">/); // no wf-editform on the creation form
+    expect(editorData(newPage).id).toBeNull(); // P3.7: no rule yet -> canvas starts in edit mode client-side
   });
 
   it("canvas create -> round-trips; canvas save maps to the same JSON as the form would; revision+audit source canvas, version bumps, actor user", async () => {
