@@ -180,6 +180,7 @@ export function migrate(db: Db): void {
   migrateWorkflowP1Columns(db);
   migrateRuleSourceCanvas(db);
   migrateProposalAuditActions(db);
+  migrateRerunAudit(db);
   const ftsMissing = !db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='inbound_fts'").get();
   db.exec(FTS_SCHEMA);
   if (ftsMissing) db.exec("INSERT INTO inbound_fts(inbound_fts) VALUES('rebuild')");
@@ -298,6 +299,44 @@ DROP TABLE audit_log;
 ALTER TABLE audit_log_p35 RENAME TO audit_log;`);
   db.exec("CREATE INDEX IF NOT EXISTS audit_log_org_id_idx ON audit_log(org_id)");
   db.exec("CREATE INDEX IF NOT EXISTS audit_log_target_idx ON audit_log(target_type, target_id)");
+}
+
+/**
+ * P3.6: widen the audit source CHECK to 'ui'/'ios' and the audit action CHECK to
+ * 'message.rerun_rules' (sqlite cannot ALTER a CHECK; same guarded rebuild).
+ */
+function migrateRerunAudit(db: Db): void {
+  const rebuild = (table: string, tmp: string, cols: string, ddl: string, indexes: string[], marker: string): void => {
+    const row = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name=?").get(table) as { sql: string } | undefined;
+    if (!row || row.sql.includes(`'${marker}'`)) return;
+    db.exec(`CREATE TABLE ${tmp} (id INTEGER PRIMARY KEY AUTOINCREMENT, ${ddl});
+INSERT INTO ${tmp} (${cols}) SELECT ${cols} FROM ${table};
+DROP TABLE ${table};
+ALTER TABLE ${tmp} RENAME TO ${table};`);
+    for (const ix of indexes) db.exec(`CREATE INDEX IF NOT EXISTS ${ix}`);
+  };
+  const sources = "'form','api','toggle','canvas','ai_proposal','ui','ios','system'";
+  const actions = "'rule.create','rule.update','rule.enable','rule.disable','rule.delete','proposal.create','proposal.revise','proposal.reject','message.rerun_rules'";
+  rebuild(
+    "rule_revisions",
+    "rule_revisions_p36",
+    "rule_id, org_id, version, snapshot_json, diff_json, actor_type, actor_id, source, proposal_id, ts",
+    `rule_id TEXT NOT NULL, org_id TEXT, version INTEGER NOT NULL, snapshot_json TEXT NOT NULL, diff_json TEXT,
+  actor_type TEXT NOT NULL CHECK (actor_type IN ('user','hermes','system')), actor_id TEXT NOT NULL,
+  source TEXT NOT NULL CHECK (source IN (${sources})), proposal_id TEXT, ts TEXT NOT NULL`,
+    ["rule_revisions_rule_id_idx ON rule_revisions(rule_id)", "rule_revisions_org_id_idx ON rule_revisions(org_id)"],
+    "ios",
+  );
+  rebuild(
+    "audit_log",
+    "audit_log_p36",
+    "org_id, ts, actor_type, actor_id, action, target_type, target_id, diff_json, source",
+    `org_id TEXT, ts TEXT NOT NULL, actor_type TEXT NOT NULL CHECK (actor_type IN ('user','hermes','system')), actor_id TEXT NOT NULL,
+  action TEXT NOT NULL CHECK (action IN (${actions})),
+  target_type TEXT NOT NULL, target_id TEXT NOT NULL, diff_json TEXT,
+  source TEXT CHECK (source IN (${sources}))`,
+    ["audit_log_org_id_idx ON audit_log(org_id)", "audit_log_target_idx ON audit_log(target_type, target_id)"],    "message.rerun_rules",
+  );
 }
 
 export function openDb(path: string): Db {

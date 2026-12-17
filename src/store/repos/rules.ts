@@ -299,6 +299,11 @@ export async function ruleRunStatusesForEmail(db: Db, emailId: string): Promise<
   return rows.map((r) => ({ status: r.status as string, detail: (r.detail as string | null) ?? null }));
 }
 
+/** Prior successful run of one action of one rule on one message — the rerun-rules already-done marker (P3.6). */
+export async function hasOkRuleRun(db: Db, ruleId: string, emailId: string, action: string): Promise<boolean> {
+  return !!(await db.one("SELECT 1 AS x FROM rule_runs WHERE rule_id = $1 AND email_id = $2 AND action = $3 AND status = 'ok'", [ruleId, emailId, action]));
+}
+
 export interface RuleRunFilter {
   user_id?: string;
   email_id?: string;

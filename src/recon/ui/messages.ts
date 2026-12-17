@@ -13,7 +13,8 @@ import { SESSION_COOKIE, principalFromCookie, type Principal } from "../principa
 import { emptyState, fmtFull, fmtSize, fmtWhen, icon, messageList, parseFrom, statusBadge } from "./layout.js";
 import { esc, page } from "./ui.js";
 import { proposalMessageBox } from "./proposals.js";
-import { csrfFor } from "./workflows.js";
+import { csrfFor, csrfOk } from "./workflows.js";
+import { rerunRulesForMessage } from "../rerun.js";
 
 /**
  * Mailbox + message views (T11 + feat/recon-ui polish):
@@ -147,7 +148,7 @@ function attachmentsHtml(m: MessageRow, atts: AttRow[]): string {
     .join("\n")}</div>`;
 }
 
-async function messageMain(ctx: Ctx, p: Principal, m: MessageRow, proposalBox = ""): Promise<string> {
+async function messageMain(ctx: Ctx, p: Principal, m: MessageRow, proposalBox = "", csrf = ""): Promise<string> {
   const atts = (await messagesRepo.attachmentsForMessage(dbx(ctx), m.id)) as unknown as AttRow[];
   const runs = await ruleRunsFor(ctx, m.id);
   let backId: string | undefined;
@@ -179,6 +180,11 @@ async function messageMain(ctx: Ctx, p: Principal, m: MessageRow, proposalBox = 
 <div class="msg-actions">
 ${tCount > 1 ? `<a class="btn sm" href="/messages/${esc(m.id)}/thread">${icon("thread")} Thread (${tCount})</a>` : ""}
 <a class="btn sm" href="/messages/${esc(m.id)}/raw">${icon("code")} View raw</a>
+${
+    csrf
+      ? `<form method="post" action="/messages/${esc(m.id)}/rerun" class="inline"><input type="hidden" name="csrf" value="${esc(csrf)}"><button class="btn sm" title="Run this mailbox's enabled rules on this message again">Re-run rules</button></form>`
+      : ""
+  }
 </div></div>
 <div class="status-line">${statusBadge(m.processing_status)}${m.processing_error && m.processing_status !== "processed" ? `<span>${esc(m.processing_error)}</span>` : ""}${
     m.processed_at ? `<span>· processed ${esc(fmtFull(iso(m.processed_at)))}</span>` : ""
@@ -240,7 +246,31 @@ export function messagesUiRoutes(ctx: Ctx): Hono {
       : c.req.query("msg")
         ? `<div class="pill ok" style="margin:.4rem 0">${esc(c.req.query("msg")!)}</div>`
         : "";
-    return c.html(page(m.subject || "Message", "", flash + (await messageMain(ctx, g.principal, m, box)), { principal: g.principal }));
+    return c.html(page(m.subject || "Message", "", flash + (await messageMain(ctx, g.principal, m, box, csrfFor(ctx, g.raw))), { principal: g.principal }));
+  });
+
+  // POST /messages/:id/rerun — the message-page "Re-run rules" button (P3.6).
+  // Same session gate + CSRF as every other recon form; delegates to the shared
+  // rerun core with source "ui" so the audit row reflects the UI origin.
+  app.post("/messages/:id/rerun", async (c) => {
+    const g = await gate(getCookie(c, SESSION_COOKIE));
+    if (!g) return c.redirect("/login", 302);
+    const id = c.req.param("id");
+    const back = `/messages/${encodeURIComponent(id)}`;
+    const form = await c.req.parseBody();
+    if (!csrfOk(ctx, g.raw, form["csrf"])) return c.redirect(`${back}?err=${encodeURIComponent("Session expired – try again")}`, 302);
+    try {
+      const res = await rerunRulesForMessage(ctx, g.principal, id, "ui");
+      if (!res) return c.redirect(`${back}?err=${encodeURIComponent("Message not found")}`, 302);
+      const summary =
+        res.failed > 0
+          ? `Re-run finished: ${res.ran} action(s) run, ${res.failed} failed`
+          : `Re-run finished: ${res.ran} action(s) run, ${res.skipped} already done`;
+      const key = res.failed > 0 ? "err" : "msg";
+      return c.redirect(`${back}?${key}=${encodeURIComponent(summary)}`, 302);
+    } catch {
+      return c.redirect(`${back}?err=${encodeURIComponent("Could not re-run rules")}`, 302);
+    }
   });
 
   // GET /messages/:id/raw — original source as escaped text (download via the scoped API).

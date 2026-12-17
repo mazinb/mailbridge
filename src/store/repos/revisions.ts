@@ -33,8 +33,9 @@ export type RuleAuditAction =
   | "rule.delete"
   | "proposal.create"
   | "proposal.revise"
-  | "proposal.reject";
-export type RuleAuditSource = "form" | "api" | "toggle" | "canvas" | "ai_proposal" | "system";
+  | "proposal.reject"
+  | "message.rerun_rules";
+export type RuleAuditSource = "form" | "api" | "toggle" | "canvas" | "ai_proposal" | "ui" | "ios" | "system";
 
 export interface NewRuleRevision {
   rule_id: string;

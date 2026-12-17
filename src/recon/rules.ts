@@ -36,7 +36,7 @@ const ACTION_TYPES = new Set(["pdf_unlock", "parse", "webhook", "forward", "labe
 const isAdmin = (p: Principal) => p.kind === "system" || p.isAdmin;
 
 /** The authenticated principal as audit actor: user id, or the system principal. (hermes arrives in P4.) */
-const actorOf = (p: Principal): { actor_type: "user" | "system"; actor_id: string } =>
+export const actorOf = (p: Principal): { actor_type: "user" | "system"; actor_id: string } =>
   p.kind === "user" && p.userId ? { actor_type: "user", actor_id: p.userId } : { actor_type: "system", actor_id: "system" };
 
 /** Audit source for a service-layer mutation: the UI toggle path sends enabled-only patches;

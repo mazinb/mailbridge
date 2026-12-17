@@ -16,6 +16,7 @@ import { createRule, deleteRule, getRule, getRuleIncludingDeleted, listRules, Ru
 import { createSecret, deleteSecret, listSecrets, secretsKey } from "./secrets.js";
 import { ensureRulesSchema } from "./rules-schema.js";
 import { dryRunRule } from "./rule-dryrun.js";
+import { isRerunSource, rerunRulesForMessage } from "./rerun.js";
 import { messageVisible, scopeSql } from "./scope.js";
 import { recentMessageIds } from "../store/repos/messages.js";
 
@@ -171,6 +172,17 @@ export function rulesApiRoutes(ctx: Ctx): Hono<PrincipalVars> {
     const p = c.get("principal");
     const ok = await deleteSecret(ctx, p.kind === "system" || p.isAdmin ? null : p.userId ?? "", c.req.param("id"));
     return ok ? c.json({ ok: true }) : apiError(404, "not_found", "secret not found");
+  });
+
+  // P3.6: re-run the caller's enabled rules on one message, for real, idempotently
+  // (body source api|ui|ios tags the audit row; default api).
+  app.post("/v1/messages/:id/rerun-rules", auth, async (c) => {
+    const p = c.get("principal");
+    const b = await body(c);
+    const src: unknown = b.source ?? "api";
+    if (!isRerunSource(src)) return apiError(422, "invalid_source", "source must be api, ui or ios");
+    const res = await rerunRulesForMessage(ctx, p, c.req.param("id"), src);
+    return res ? c.json({ ok: true, ...res }) : apiError(404, "not_found", "message not found");
   });
 
   // Unlocked PDF copies produced by pdf_unlock actions.

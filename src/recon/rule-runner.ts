@@ -21,7 +21,7 @@ import type { Rule, RuleAction } from "./rules.js";
 
 /** Runs per-user rules on email.received for messages linked to the rule owner's mailboxes. */
 
-type Outcome = { status: "ok" | "error" | "stub"; detail: string };
+export type Outcome = { status: "ok" | "error" | "stub"; detail: string };
 
 export interface Msg { id: string; s3_key: string; from_addr: string; subject: string | null }
 export interface Att { id: string; filename: string; content_type: string; object_key: string; size: number }
@@ -212,4 +212,28 @@ export function startRuleRunner(ctx: Ctx): void {
     if (!ev.email_id) return;
     void runRulesForEmail(ctx, ev.email_id).catch((e) => ctx.log("rule runner failed", { error: e instanceof Error ? e.message : String(e) }));
   });
+}
+
+/** One executed action, as reported by the rerun endpoint (P3.6). */
+export interface RerunActionOutcome {
+  action: string;
+  /** ran = executed now; skipped = already done by a previous run (this or the ingest-time runner). */
+  status: "ran" | "skipped" | "error";
+  detail: string;
+}
+
+/**
+ * Run a single rule action for real and record its rule_runs row — the shared
+ * execution core for the event-driven runner and POST /v1/messages/:id/rerun-rules.
+ * Caller has already decided the action is not a skipped-as-already-done case.
+ */
+export async function runRuleActionLogged(ctx: Ctx, rule: Rule, msg: Msg, atts: Att[], a: RuleAction): Promise<Outcome> {
+  let o: Outcome;
+  try {
+    o = await runAction(ctx, rule, msg, atts, a);
+  } catch (e) {
+    o = { status: "error", detail: e instanceof Error ? e.message : String(e) };
+  }
+  await logRun(ctx, rule, msg.id, a.type, o);
+  return o;
 }
